@@ -33,12 +33,12 @@ KNOWN_MODES: dict[tuple[str, str | None], UsbMode] = {
     ("0fce", "adde"): UsbMode(
         "sony-flash",
         "Sony Xperia flash mode (S1 Service / green LED)",
-        "Repairable with Xperia Companion 'Software repair', or by flashing an FTF "
-        "with the userdata partition excluded so your files survive.",
+        "Repairable by reinstalling the system with Newflasher, answering 'y' when it asks "
+        "whether to keep userdata. Xperia Companion's 'Software repair' erases everything.",
     ),
     ("0fce", "0dde"): UsbMode(
         "sony-fastboot",
-        "Sony Xperia S1Boot fastboot (blue LED)",
+        "Sony Xperia S1Boot fastboot (blue LED, or a blue star on screen)",
         "fastboot works here. Boot/flash system images; do NOT erase userdata.",
     ),
     ("0fce", "b00b"): UsbMode("sony-mtp", "Sony Xperia in MTP mode", "Phone is booted; enable USB debugging."),
@@ -91,6 +91,11 @@ class UsbDevice:
         if m:
             return m
         return KNOWN_MODES.get((self.vid.lower(), None))
+
+    @property
+    def names_a_mode(self) -> bool:
+        """True when the exact USB ID says what mode this is, not just whose phone it is."""
+        return self.key in KNOWN_MODES
 
     @property
     def has_driver_problem(self) -> bool:

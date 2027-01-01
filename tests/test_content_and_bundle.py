@@ -35,7 +35,7 @@ def test_row_parsing_ignores_noise():
 def test_security_exception_becomes_a_useful_error():
     with pytest.raises(ProviderError) as exc:
         check_provider_output("java.lang.SecurityException: Permission Denial: reading SmsProvider")
-    assert "companion app" in str(exc.value)
+    assert "refused to share" in str(exc.value)
 
 
 def test_missing_provider_is_distinguished():
@@ -49,7 +49,9 @@ def test_clean_output_passes():
 
 
 def test_vcard_fallback_escapes_special_characters():
-    text = rows_to_vcard([{"display_name": "Smith, John;Jr", "number": "+441234"}])
+    row = {"lookup": "k", "display_name": "Smith, John;Jr", "mimetype": "x/phone_v2", "data1": "+441234", "data2": "2"}
+    text, people = rows_to_vcard([row])
+    assert people == 1
     assert "FN:Smith\\, John\\;Jr" in text
     assert "TEL;TYPE=CELL:+441234" in text
     assert text.startswith("BEGIN:VCARD")

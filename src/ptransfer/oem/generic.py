@@ -28,14 +28,15 @@ _COMMON_STEPS = (
         action="scan",
     ),
     RescueStep(
-        "Boot to recovery and wipe cache",
-        "Data-safe. Clears a corrupted update that is stopping the boot.",
+        "In recovery, choose 'Reboot system now' or 'Try again'",
+        "'Wipe cache partition' is also safe if the menu has exactly that line. Most newer phones do "
+        "not; never choose 'Wipe data' instead, because that erases everything.",
         action="reboot-recovery",
     ),
     RescueStep(
-        "Reflash stock firmware, skipping userdata",
-        "Every vendor tool has a mode that reinstalls system partitions only. Use it. The one "
-        "thing never to accept is a flow that erases userdata.",
+        "Reinstall the maker's software, keeping userdata",
+        "Most makers have a tool for this, and some offer a mode that keeps your data. Never accept a "
+        "step that erases userdata or offers a factory reset.",
         DataSafety.USUALLY_SAFE,
     ),
     RescueStep(
@@ -83,16 +84,33 @@ PROFILES = [
         ),
         tools=(
             VendorTool(
+                "Samsung service centre",
+                "https://www.samsung.com/support/",
+                "Can reinstall the software on a phone that will not start.",
+                DataSafety.USUALLY_SAFE,
+                "Ask in writing for a repair that does not erase the phone.",
+            ),
+            VendorTool(
                 "Samsung Smart Switch - Emergency software recovery",
                 "https://www.samsung.com/us/support/owners/app/smart-switch",
-                "Reinstalls firmware on a phone stuck in download mode.",
-                DataSafety.USUALLY_SAFE,
-                "Needs the model and serial from the phone's label or box.",
+                "Reinstalls the software on a phone that will not start.",
+                DataSafety.WIPES,
+                "Samsung ties this to a factory reset. Only once you have given up on the data.",
             ),
         ),
         notes=(
-            "Flashing with Odin: use the HOME_CSC file, not the plain CSC. HOME_CSC keeps userdata; "
-            "CSC wipes it.",
+            "From One UI 7 the phone blocks USB while it is locked: about an hour after locking, and "
+            "after every restart. So do not restart a Samsung with a dead screen. Unlock it by "
+            "fingerprint first if you can.",
+            "Dead screen: Galaxy S, Note and Fold models can show their picture on a monitor through a "
+            "USB-C hub with HDMI, with a mouse and keyboard in the same hub. Samsung says to hold both "
+            "volume buttons while connecting it.",
+            "Turn off Auto Blocker (Settings > Security and privacy) before using this app; it blocks "
+            "commands sent over USB. Turn it back on afterwards.",
+            "Samsung removed the cache wipe, logs and update-from-PC options from many phones' "
+            "recovery menus in 2026.",
+            "Repairers who use Odin: HOME_CSC is meant to keep your data and plain CSC erases it, but "
+            "nobody guarantees it.",
         ),
     ),
     _profile(
@@ -223,8 +241,8 @@ FALLBACK = VendorProfile(
     ),
     rescue_steps=_COMMON_STEPS,
     notes=(
-        "Since Android 10, /data is encrypted per-user with a key derived from your screen lock. "
-        "A phone that cannot boot Android cannot decrypt its own storage, so no PC tool can pull "
-        "your files out of it. Repairing the boot is the only path to the data.",
+        "Phones sold with Android 10 or later encrypt their storage. A phone that cannot start "
+        "Android cannot decrypt it, so no PC tool can pull your files out. Repairing the boot is the "
+        "only path to the data.",
     ),
 )

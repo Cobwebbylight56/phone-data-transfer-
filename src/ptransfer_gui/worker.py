@@ -38,7 +38,8 @@ class Job(QRunnable):
     def run(self) -> None:  # pragma: no cover - thread body
         reporter = Reporter(self._emit)
         try:
-            result = self.fn(reporter=reporter, cancel=self.cancel, **self.kwargs)
+            with self.cancel.active():
+                result = self.fn(reporter=reporter, cancel=self.cancel, **self.kwargs)
         except Cancelled:
             self.signals.failed.emit("Cancelled.")
         except Exception as exc:

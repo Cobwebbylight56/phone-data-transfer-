@@ -2,7 +2,7 @@
 
 The honest physics of this, which the whole module is built around:
 
-Since Android 10 every phone ships with file-based encryption. The key for
+Every phone sold with Android 10 or later uses file-based encryption. The key for
 your photos and messages is wrapped by your screen lock and only unwrapped
 *after* Android boots and you unlock once. A phone stuck at the logo has never
 unwrapped it. So a PC connected to a dead phone is looking at ciphertext, and
@@ -21,12 +21,13 @@ from __future__ import annotations
 import logging
 import posixpath
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .adb import Adb
 from .devices import Device, DeviceManager, State
-from .fastboot import Fastboot
+from .fastboot import battery_note
 from .oem import DataSafety, RescueStep, VendorProfile, profile_for, profile_for_usb_vendor
 from .proc import Cancel
 from .progress import Reporter
@@ -194,29 +195,35 @@ def diagnose(devices: list[Device], hint_brand: str = "") -> Diagnosis:
             data_reachable=False,
             steps=[
                 RescueStep(
-                    "Try reading storage from recovery anyway",
-                    "Worth one attempt: older phones and some custom recoveries will hand the files "
-                    "over. This app will tell you plainly if the storage comes back encrypted.",
-                    action="extract-from-recovery",
-                ),
-                RescueStep(
-                    "Wipe the cache partition",
-                    "In the recovery menu choose 'Wipe cache partition'. This does not touch your "
-                    "files and often fixes a boot loop caused by a failed update.",
-                ),
-                RescueStep(
-                    "Reboot and see if it starts",
-                    "If it boots, back up straight away.",
+                    "Choose 'Reboot system now' or 'Try again'",
+                    "If it starts, back up straight away.",
                     action="reboot-system",
                 ),
                 RescueStep(
-                    "Sideload a full OTA if you have the signed zip",
-                    "Recovery > 'Apply update from ADB', then point this app at the zip. A full OTA "
-                    "rebuilds the system and keeps userdata.",
+                    "Choose 'View recovery logs' and photograph what it says",
+                    "Use the volume buttons to move and Power to select. The last lines usually name "
+                    "the fault. A PC cannot fetch this log from a locked phone.",
+                ),
+                RescueStep(
+                    "Sideload a full OTA if you have the maker's signed zip",
+                    "Recovery > 'Apply update from ADB', then point this app at the zip. It must be a "
+                    "full update for this exact model, the same version or newer. It rebuilds the "
+                    "system and keeps your files.",
+                    DataSafety.USUALLY_SAFE,
                     action="sideload",
                 ),
-                # Brand steps that only work from recovery - for Nokia, the
-                # signed OTA already sitting on the phone.
+                RescueStep(
+                    "Wipe the cache partition, only if the menu has that exact line",
+                    "It does not touch your files. Most newer phones do not have it. If it is not "
+                    "there, skip this step: 'Wipe data' is not the same thing and erases everything.",
+                ),
+                RescueStep(
+                    "Try reading storage from recovery",
+                    "Works on some older phones and phones with a custom recovery. On a locked phone "
+                    "with its original software it is refused.",
+                    action="extract-from-recovery",
+                ),
+                # Brand steps that only work from recovery.
                 *_vendor_steps(profile, State.RECOVERY, only_state_specific=True),
                 *_vendor_steps(profile, State.RECOVERY, risky_only=True),
             ],
@@ -229,10 +236,13 @@ def diagnose(devices: list[Device], hint_brand: str = "") -> Diagnosis:
     if device.state is State.BOOTLOADER:
         unlocked = (device.fastboot_vars.get("unlocked") or "").lower()
         warn = []
+        battery = battery_note(device.fastboot_vars)
+        if battery:
+            warn.append(battery)
         if unlocked in ("no", "false"):
             warn.append(
-                "Bootloader is locked. Stock signed firmware still flashes fine; do not unlock it, "
-                "because unlocking forces a full wipe."
+                "Bootloader is locked. That is normal. Do not unlock it, because unlocking forces a "
+                "full wipe."
             )
         return Diagnosis(
             device=device,
@@ -246,25 +256,28 @@ def diagnose(devices: list[Device], hint_brand: str = "") -> Diagnosis:
             data_reachable=False,
             steps=[
                 RescueStep(
-                    "Just try booting it",
-                    "Some phones sit in fastboot after an interrupted update and boot fine when told to.",
+                    "Charge it for 30 minutes, then just try booting it",
+                    "A flat battery looks like a broken phone. Some phones also sit in fastboot after an interrupted update and boot fine when told to.",
                     action="reboot-system",
                 ),
-                # Brand steps that only work from fastboot - the A/B slot switch
-                # above all - belong here, ahead of the generic advice.
+                # Brand steps that only work from fastboot.
                 *_vendor_steps(profile, State.BOOTLOADER, only_state_specific=True),
                 RescueStep(
                     "Boot into recovery from here",
-                    "Recovery gives you the data-safe cache wipe and OTA sideload options.",
+                    "Recovery can try starting again, show its log, and install a full update.",
                     action="reboot-recovery",
                 ),
                 RescueStep(
                     "Reflash the system partitions with stock firmware - never userdata",
-                    "Use the vendor tool listed below in its 'keep data' mode. This app refuses to "
-                    "flash userdata for you, on purpose.",
+                    "Only if the maker offers a tool that clearly keeps your data. This app refuses to flash "
+                    "userdata for you, on purpose.",
                     DataSafety.USUALLY_SAFE,
                 ),
-                *_vendor_steps(profile, State.BOOTLOADER, actions=("", "backup-now")),
+                *(
+                    s
+                    for s in _vendor_steps(profile, State.BOOTLOADER, actions=("", "backup-now"))
+                    if not s.title.startswith("Charge")
+                ),
             ],
             warnings=warn,
         )
@@ -326,6 +339,31 @@ def diagnose(devices: list[Device], hint_brand: str = "") -> Diagnosis:
             ],
         )
 
+    if device.usb is not None and not device.serial:
+        return Diagnosis(
+            device=device,
+            profile=profile,
+            situation="Windows can see the phone, but it is not answering",
+            severity="unknown",
+            explanation=(
+                "The cable works. Either the phone has started and USB debugging is off, or it is "
+                "stuck while starting. Call it, or look at its screen, to tell which."
+            ),
+            data_reachable=False,
+            steps=[
+                RescueStep(
+                    "If it has started: turn on USB debugging",
+                    "The Phones tab has 'Ask the phone for permission', with the steps for this brand.",
+                ),
+                RescueStep(
+                    "If you only need photos and files: use File transfer",
+                    "Unlock the phone, tap the USB notification and choose 'File transfer'. It needs no "
+                    "USB debugging, and the phone then appears in Windows Explorer.",
+                ),
+                *profile.rescue_steps,
+            ],
+        )
+
     return Diagnosis(
         device=device,
         profile=profile,
@@ -335,6 +373,22 @@ def diagnose(devices: list[Device], hint_brand: str = "") -> Diagnosis:
         data_reachable=False,
         steps=list(profile.rescue_steps),
     )
+
+
+def ota_problem(path: Path) -> str:
+    """Why this file cannot be an update package, or "" if it looks like one."""
+    if not path.exists():
+        return f"{path} does not exist."
+    if path.suffix.lower() != ".zip":
+        return "An OTA package is a .zip file. Pick the full OTA, not a factory image archive."
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return f"{path.name} is damaged or only partly downloaded. Download it again."
+    if "META-INF/com/android/metadata" not in names and "payload.bin" not in names:
+        return f"{path.name} is a zip, but not an Android update package."
+    return ""
 
 
 @dataclass
@@ -375,12 +429,11 @@ class RescueEngine:
         where = target or "system"
         return f"Reboot to {where} requested." if res.ok else f"Reboot failed: {res.output.strip()[:200]}"
 
-    def sideload(self, device: Device, zip_path: str) -> str:
+    def sideload(self, device: Device, zip_path: str) -> tuple[bool, str]:
         p = Path(zip_path)
-        if not p.exists():
-            return f"{zip_path} does not exist."
-        if p.suffix.lower() != ".zip":
-            return "An OTA package is a .zip file. Pick the full OTA, not a factory image archive."
+        problem = ota_problem(p)
+        if problem:
+            return False, problem
         self.report.status(f"Sideloading {p.name} - do not unplug the phone")
         res = self.manager.adb.sideload(
             str(p),
@@ -389,8 +442,12 @@ class RescueEngine:
             cancel=self.cancel,
         )
         if res.ok:
-            return "Sideload finished. Choose 'Reboot system now' on the phone."
-        return f"Sideload failed: {res.output.strip()[-300:]}"
+            return True, "Sideload finished. Choose 'Reboot system now' on the phone."
+        return False, (
+            f"The phone did not take the update: {res.output.strip()[-300:]}\n"
+            "Recovery accepts only the maker's own package for this exact model, the same version "
+            "or newer. If the phone offers a factory reset, say no."
+        )
 
     # --- the interesting one -----------------------------------------
     def extract_from_recovery(self, device: Device, dest: str | Path) -> ExtractionResult:
@@ -411,12 +468,13 @@ class RescueEngine:
             return ExtractionResult(
                 False,
                 "This recovery does not provide an adb shell, so there is nothing to read from. "
-                "Repairing the boot is the only route to the data.",
+                "That is normal on a locked phone with its original software. Repairing the boot "
+                "is the only route to the data.",
             )
 
-        # Recovery usually leaves /data unmounted.
-        adb.shell("mount /data 2>/dev/null", serial, timeout=30)
-        adb.shell("mount -o rw /data 2>/dev/null", serial, timeout=30)
+        # Recovery usually leaves /data unmounted. Read-only: nothing here has
+        # any business writing to the partition being rescued.
+        adb.shell("mount -o ro /data 2>/dev/null", serial, timeout=30)
 
         source = "/data/media/0"
         listing = adb.shell(f"ls {source} 2>&1", serial, timeout=60)
@@ -452,7 +510,9 @@ class RescueEngine:
             self.cancel.raise_if_cancelled()
             remote = posixpath.join(source, entry)
             self.report.progress(i / max(1, len(entries)), f"copying {entry}", done_items=i, total_items=len(entries))
-            res = adb.pull(remote, str(dest / entry), serial, timeout=None)
+            # Into the parent folder: a second attempt would otherwise nest
+            # each folder inside the one the first attempt made.
+            res = adb.pull(remote, str(dest), serial, timeout=None)
             if res.ok:
                 pulled += 1
 

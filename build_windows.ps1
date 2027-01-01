@@ -73,6 +73,15 @@ Write-Host "-- Building the CLI executable"
     --name "ptransfer" --paths src --collect-submodules ptransfer `
     "src\ptransfer\cli.py"
 
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the command line tool." }
+
+Write-Host "-- Checking that both programs start"
+$exe = if ($OneFile) { "dist\PhoneDataTransfer.exe" } else { "dist\PhoneDataTransfer\PhoneDataTransfer.exe" }
+$app = Start-Process $exe -ArgumentList "--self-test" -Wait -PassThru
+if ($app.ExitCode -notin 0, 3) { throw "PhoneDataTransfer.exe does not start." }  # 3 = tools not bundled
+& "dist\ptransfer.exe" --version
+if ($LASTEXITCODE -ne 0) { throw "ptransfer.exe does not start." }
+
 $out = Join-Path $root "dist"
 Write-Host ""
 Write-Host "Done. Output in $out" -ForegroundColor Green

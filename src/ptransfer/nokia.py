@@ -1,31 +1,21 @@
-"""Nokia (HMD Global) rescue - the part that actually does something.
+"""Nokia (HMD Global) rescue - the part that does something.
 
-The generic rescue plan tells you what to try. This module runs it, in the
-order that keeps your data, and stops the moment something works:
+What a PC can do for a Nokia that will not start is narrower than most guides
+say, because nearly all of them are locked and run stock software:
 
-1. **Read the recovery log.** Stock Android recovery writes why the boot failed
-   to ``last_log``. That single file usually names the problem outright -
-   "failed to mount /data", "dm-verity verification failed", "package is for
-   product X" - and it is readable over adb whenever the phone reaches
-   recovery. Nobody looks at it, and it is the most informative thing on a
-   bricked phone.
+* **Recovery gives a PC no shell and no files.** ``adb`` is switched off there,
+  so neither the recovery log nor a downloaded update can be fetched. The log
+  can be read on the phone's own screen, and :func:`analyse_log`
+  explains what it says.
+* **Most locked bootloaders refuse a slot switch** ("Slot Change is not allowed
+  in Lock State"). It is still tried, once, when the phone stopped starting
+  straight after an update, because it writes nothing. Otherwise it is not worth
+  it: an older system may fail to open the data and offer a factory reset.
+* **A full signed update, sideloaded, is the best repair that keeps data.** The
+  difficulty is getting the file, which HMD does not publish.
 
-2. **Switch the A/B slot.** Nearly every Nokia since the Android One line
-   carries two complete system slots. A failed update leaves the new slot
-   unbootable while the previous, working system sits untouched in the other
-   one. ``fastboot set_active`` swaps them. Nothing is written, userdata is not
-   touched, and it is the single most effective repair for the exact failure
-   Nokia owners hit most: "it rebooted during an update and now it won't start".
-
-3. **Apply an update package the phone already has.** When an OTA download
-   completed before the phone died, the signed zip is still sitting in
-   ``/data/ota_package`` or ``/cache``. Recovery will happily install it, and
-   because HMD signed it, it verifies. This is the one route to a legitimate
-   signed OTA for a Nokia, which HMD otherwise does not publish.
-
-4. **Wipe the cache partition**, which is data-safe and clears a jammed update.
-
-Everything here is reversible or non-destructive. Nothing in this module
+The log and package lookups still run, because they do work on the few phones
+with an unlocked bootloader or a custom recovery. Nothing in this module
 formats, erases, or unlocks anything.
 """
 
@@ -41,13 +31,29 @@ from pathlib import Path
 
 from .adb import Adb
 from .devices import Device, DeviceManager, State
-from .fastboot import SlotInfo
+from .fastboot import SlotInfo, battery_note
 from .platform_tools import user_data_dir
 from .proc import Cancel, ToolError
-from .progress import Reporter
+from .progress import Reporter, human_bytes
+from .recovery import ota_problem
 from .usb import enumerate_usb
 
 log = logging.getLogger(__name__)
+
+FASTBOOT_KEYS = (
+    "Switch the phone off, connect it to the PC, then hold Volume Down + Power until a menu appears "
+    "(on a Nokia 8, hold only Volume Down)."
+)
+RECOVERY_KEYS = (
+    "Open the fastboot menu (phone off, USB connected, Volume Down + Power) and choose Recovery mode. "
+    "On models without that choice: phone off, USB connected, hold Volume Up + Power, and let go of "
+    "Power at the logo."
+)
+READ_LOG_ON_PHONE = (
+    "A locked Nokia does not let a PC read its log. On the phone, open recovery, choose 'View recovery "
+    "logs' with the volume buttons and Power, and photograph the last lines."
+)
+NO_RESET = "If the phone offers a factory reset or 'Erase all data', say no: that destroys your files."
 
 # Where stock Android leaves the record of a failed boot or update. A/B devices
 # usually have no /cache partition and use /data/cache instead.
@@ -58,6 +64,7 @@ RECOVERY_LOG_PATHS = (
     "/cache/recovery/last_install",
     "/data/cache/recovery/last_log",
     "/data/cache/recovery/last_install",
+    "/data/misc/recovery/last_log",
     "/mnt/rescue/log",
 )
 
@@ -135,8 +142,8 @@ LOG_SIGNATURES: tuple[tuple[str, Finding], ...] = (
         Finding(
             "failed to mount /data",
             "The data partition will not mount. That is where all your files live.",
-            "Do NOT accept any offer to format data - that is what destroys it. A filesystem "
-            "check from a service tool can often mount it again with everything intact.",
+            "Do NOT accept any offer to format data - that is what destroys it. Ask an HMD care "
+            "centre for a repair that keeps the data.",
             "serious",
         ),
     ),
@@ -145,8 +152,8 @@ LOG_SIGNATURES: tuple[tuple[str, Finding], ...] = (
         Finding(
             "dm-verity failure",
             "Verified boot rejected the system partition: it has been modified or corrupted.",
-            "The system needs reflashing, but userdata is untouched by this fault. Switch A/B "
-            "slot first - the other slot's system is usually intact.",
+            "The system needs reinstalling, but your files are not touched by this fault. Switch A/B "
+            "slot first if this began right after an update; otherwise sideload a full update.",
             "warning",
         ),
     ),
@@ -183,8 +190,8 @@ LOG_SIGNATURES: tuple[tuple[str, Finding], ...] = (
         Finding(
             "the active slot is unbootable",
             "The bootloader has given up on the current system slot.",
-            "Switch to the other A/B slot - this is exactly the case it exists for, and it "
-            "does not touch your data.",
+            "Try the other A/B slot once. It does not touch your data, though most locked phones "
+            "refuse it.",
             "info",
         ),
     ),
@@ -203,11 +210,17 @@ LOG_SIGNATURES: tuple[tuple[str, Finding], ...] = (
         Finding(
             "cache partition problem",
             "The cache partition will not mount.",
-            "Wipe cache partition from the recovery menu - data-safe, and it usually clears this.",
+            "Choose 'Wipe cache partition' if the recovery menu has exactly that line. If it does "
+            "not, leave it: 'Wipe data' is a different thing and erases everything.",
             "info",
         ),
     ),
 )
+
+
+def analyse_log(text: str) -> list[Finding]:
+    """Known faults in a recovery log, or in lines someone typed from the phone's screen."""
+    return [f for pattern, f in LOG_SIGNATURES if re.search(pattern, text, re.IGNORECASE)]
 
 
 @dataclass
@@ -338,8 +351,7 @@ class NokiaReport:
             out.append("-" * 36)
             for p in self.ota_packages:
                 out.append(f"  {p}")
-            out.append("  These are signed by HMD and can be applied from recovery - the one")
-            out.append("  legitimate route to a signed Nokia OTA.")
+            out.append("  Recovery accepts one only if it is complete and made for this phone.")
             out.append("")
 
         if self.steps:
@@ -418,7 +430,7 @@ class NokiaRescue:
                 "switch slot",
                 "skipped",
                 "The phone must be in fastboot for this.",
-                "Power off, hold Volume Down, then connect USB.",
+                FASTBOOT_KEYS,
             )
         try:
             info = self.manager.fastboot.slots(device.serial or None)
@@ -438,25 +450,40 @@ class NokiaRescue:
         if target == info.current:
             return StepOutcome("switch slot", "skipped", f"Already booting from slot {target.upper()}.")
 
+        if info.unbootable.get(target):
+            return StepOutcome(
+                "switch slot",
+                "skipped",
+                f"The phone has marked slot {target.upper()} as not starting, so switching to it "
+                "cannot help.",
+            )
+
         self.report.status(f"Switching from slot {info.current.upper() or '?'} to slot {target.upper()}")
+        # Written down first: if the PC or phone dies now, --undo-slot still works.
+        earlier = last_slot_switch()
+        remember_slot_switch(device.serial, info.current, target)
         res = self.manager.fastboot.set_active(target, device.serial or None)
         if res.ok:
             return StepOutcome(
                 "switch slot",
                 "ok",
                 f"Now set to boot from slot {target.upper()}. Reboot and see if it starts.",
-                "Nothing was erased. If it boots, back up immediately - then let it finish "
-                "updating properly.",
+                "Nothing was erased. If it boots, back up immediately. " + NO_RESET,
             )
 
+        if earlier:
+            remember_slot_switch(earlier.get("serial", ""), earlier.get("from", ""), earlier.get("to", ""))
+        else:
+            clear_slot_switch()
         output = res.output.strip()
         if "not allowed" in output.lower() or "locked" in output.lower():
             return StepOutcome(
                 "switch slot",
                 "failed",
                 "The locked bootloader refuses to switch slots.",
-                "Not a dead end: the bootloader retries the other slot by itself after several "
-                "failed boots. Leave the phone trying to boot a few times before moving on.",
+                "That is normal and there is no safe way round it. If the trouble began right after "
+                "an update, leave the phone on its charger and let it retry several times: it can go "
+                "back to the older system by itself. " + NO_RESET,
             )
         return StepOutcome("switch slot", "failed", output[:200] or "set_active failed")
 
@@ -477,17 +504,11 @@ class NokiaRescue:
         return "\n\n".join(chunks)
 
     def analyse_log(self, text: str) -> list[Finding]:
-        findings: list[Finding] = []
-        seen: set[str] = set()
-        for pattern, finding in LOG_SIGNATURES:
-            if re.search(pattern, text, re.IGNORECASE) and finding.signature not in seen:
-                findings.append(finding)
-                seen.add(finding.signature)
-        return findings
+        return analyse_log(text)
 
     # --- on-device OTA --------------------------------------------------
     def find_ota_packages(self, device: Device) -> list[str]:
-        """Signed update packages the phone downloaded before it broke."""
+        """Update packages on the phone. A locked phone hides the ones it downloaded itself."""
         if device.state not in (State.RECOVERY, State.SIDELOAD, State.ONLINE):
             return []
         adb = self.manager.adb
@@ -507,8 +528,7 @@ class NokiaRescue:
         """Copy a package off the phone and sideload it back through recovery.
 
         The round trip is deliberate: recovery's own "apply from /cache" menu
-        entry does not exist on most modern builds, but sideload does, and the
-        package is already signed by HMD so it verifies either way.
+        entry does not exist on most modern builds, but sideload does.
         """
         adb = self.manager.adb
         serial = device.serial or None
@@ -521,20 +541,17 @@ class NokiaRescue:
         if not local.exists():
             return StepOutcome("apply update", "failed", f"Could not copy it: {res.output.strip()[:160]}")
 
-        size = local.stat().st_size
-        if size < 10 * 1024 * 1024:
-            return StepOutcome(
-                "apply update",
-                "failed",
-                f"{local.name} is only {size} bytes - that is a partial download, not a usable update.",
-            )
+        problem = ota_problem(local)
+        if problem:
+            return StepOutcome("apply update", "failed", problem)
 
+        size = local.stat().st_size
         return StepOutcome(
             "apply update",
             "needs-user",
-            f"Saved {local.name} ({size // (1024 * 1024)} MB). It is signed by HMD, so recovery will accept it.",
+            f"Saved {local.name} ({human_bytes(size)}) to {local.parent}.",
             "On the phone choose 'Apply update from ADB', then run: "
-            f"ptransfer rescue --sideload {local}",
+            f'ptransfer rescue --sideload "{local}"',
         )
 
     # --- did it actually come back? ---------------------------------------
@@ -625,9 +642,10 @@ class NokiaRescue:
     ) -> RepairAttempt:
         """Go back to the system that was working before the update.
 
-        On an A/B phone the previous system is still sitting in the other slot,
-        untouched. Switching to it *is* undoing the update - and it costs
-        nothing, because no partition is written and userdata is not involved.
+        On an A/B phone the previous system can still be in the other slot.
+        Only tried while the current system has never started properly, which is
+        what a failed update looks like: once it has, the older system may not
+        be able to open the data.
         """
         name = "Revert to the previous system"
         if device.state is not State.BOOTLOADER:
@@ -636,7 +654,7 @@ class NokiaRescue:
                 False,
                 None,
                 "Needs the phone in fastboot.",
-                "Power off, hold Volume Down, then connect the USB cable and run this again.",
+                FASTBOOT_KEYS + " Then run this again.",
             )
 
         try:
@@ -652,13 +670,22 @@ class NokiaRescue:
                 "This Nokia has one system slot, so there is no previous system to go back to.",
             )
 
+        if info.successful.get(info.current) and not info.unbootable.get(info.current):
+            return RepairAttempt(
+                name,
+                False,
+                None,
+                "The system this phone uses has started properly before, so a failed update is not "
+                "what is wrong.",
+                "Going back to an older system would risk the phone refusing to open your files. A "
+                "loose cable or stuck button inside, or a damaged app, is more likely.",
+            )
+
         original, target = info.current, info.other
         self.report.status(f"Switching from slot {original.upper()} back to slot {target.upper()}")
         switch = self.switch_slot(device, target)
         if not switch.helped:
             return RepairAttempt(name, False, None, switch.message, switch.detail)
-
-        remember_slot_switch(device.serial, original, target)
 
         self.report.status("Rebooting - this takes a couple of minutes, do not unplug it")
         self.manager.fastboot.reboot("", device.serial or None)
@@ -706,7 +733,7 @@ class NokiaRescue:
                 False,
                 None,
                 "Needs the phone in recovery.",
-                "Power off, hold Volume Up, then press and hold Power - then run this again.",
+                RECOVERY_KEYS + " Then run this again.",
             )
 
         local = Path(zip_path) if zip_path else None
@@ -718,16 +745,18 @@ class NokiaRescue:
                     False,
                     None,
                     "No update package to apply.",
-                    "Nothing was downloaded to the phone before it broke, and HMD does not "
-                    "publish these. If you have the right signed zip, pass it with --ota.",
+                    "A locked phone does not let a PC fetch an update it downloaded, and HMD does not "
+                    "publish them. If you have the full zip for this exact model, choose it with "
+                    "'Apply an OTA update package' (or --ota).",
                 )
             staged = self.apply_ota_from_device(device, packages[0], Path(workdir))
             if staged.status == "failed":
                 return RepairAttempt(name, False, None, staged.message, staged.detail)
             local = Path(workdir) / Path(packages[0]).name
 
-        if not local.exists():
-            return RepairAttempt(name, False, None, f"{local} does not exist.")
+        problem = ota_problem(local)
+        if problem:
+            return RepairAttempt(name, False, None, problem)
 
         serial = device.serial or None
         if device.state is not State.SIDELOAD:
@@ -753,7 +782,9 @@ class NokiaRescue:
                 True,
                 None,
                 "The update was rejected.",
-                res.output.strip()[-300:] or "no output from the phone",
+                (res.output.strip()[-300:] or "no output from the phone")
+                + "\n      It must be a full update for this exact model, the same version or newer. "
+                + NO_RESET,
             )
 
         self.report.status("Update applied. Rebooting")
@@ -777,18 +808,18 @@ class NokiaRescue:
         zip_path: str | Path = "",
         workdir: Path | str = ".",
         timeout: float = 240.0,
+        roll_back: bool = True,
     ) -> RepairSession:
         """Try undoing the update, then finishing it, and report which worked.
 
-        Reverting goes first on purpose: it writes nothing, takes two minutes,
-        and is trivially undone. Applying an update rewrites system partitions,
+        Reverting goes first on purpose: it writes nothing and takes minutes. Applying an update rewrites system partitions,
         so it is the second thing to try, not the first.
         """
         session = RepairSession()
         self.report.start_section("bootloop", "Trying to fix the boot loop")
 
         if strategy in ("auto", "revert", "both"):
-            attempt = self.revert_update(device, timeout)
+            attempt = self.revert_update(device, timeout, roll_back)
             session.attempts.append(attempt)
             if attempt.fixed_it:
                 session.advice = (
@@ -829,11 +860,10 @@ class NokiaRescue:
         if record is None:
             return StepOutcome("undo slot switch", "skipped", "No slot switch to undo.")
         if device.state is not State.BOOTLOADER:
+            return StepOutcome("undo slot switch", "skipped", "Needs the phone in fastboot.", FASTBOOT_KEYS)
+        if record.get("serial") and device.serial and record["serial"] != device.serial:
             return StepOutcome(
-                "undo slot switch",
-                "skipped",
-                "Needs the phone in fastboot.",
-                "Power off, hold Volume Down, then connect USB.",
+                "undo slot switch", "skipped", "The slot switch on record was made on a different phone."
             )
         original = record.get("from", "")
         if original not in ("a", "b"):
@@ -903,12 +933,16 @@ class NokiaRescue:
                 StepOutcome(
                     "read recovery log",
                     "skipped",
-                    "No log reachable - the phone needs to be in recovery for this.",
-                    "Power off, hold Volume Up, then press and hold Power.",
+                    "This phone does not hand its log to a PC.",
+                    READ_LOG_ON_PHONE,
                 )
             )
 
-        # 2. The slot switch: the highest-value data-safe repair.
+        battery = battery_note(device.fastboot_vars)
+        if battery:
+            report.steps.append(StepOutcome("battery", "needs-user", battery))
+
+        # 2. Did an update fail, and is the older system still there?
         self.cancel.raise_if_cancelled()
         report.slots = self.read_slots(device)
         if report.slots is not None:
@@ -919,8 +953,10 @@ class NokiaRescue:
                         "slot check",
                         "ok",
                         f"Slot {report.slots.current.upper()} is bad and slot "
-                        f"{report.slots.other.upper()} looks healthy - switching is very likely to fix this.",
-                        "Run: ptransfer nokia --switch-slot",
+                        f"{report.slots.other.upper()} looks healthy, which is what a failed update looks "
+                        "like. Switching is worth trying once.",
+                        "Press 'Fix the boot loop', or run: ptransfer nokia --fix-bootloop. Most locked "
+                        "phones refuse it, which does no harm.",
                     )
                 )
             elif report.slots.is_ab:
@@ -928,8 +964,7 @@ class NokiaRescue:
                     StepOutcome(
                         "slot check",
                         "info",
-                        "Both slots report the same state, so a switch is a coin flip rather than "
-                        "a fix - but it erases nothing, so it is still worth one try.",
+                        "The slots do not point to a failed update, so switching is not advised.",
                     )
                 )
             else:
@@ -940,11 +975,11 @@ class NokiaRescue:
                     "slot check",
                     "skipped",
                     "Needs fastboot mode.",
-                    "Power off, hold Volume Down, then connect the USB cable.",
+                    FASTBOOT_KEYS,
                 )
             )
 
-        # 3. A signed update the phone already has.
+        # 3. An update package within reach.
         self.cancel.raise_if_cancelled()
         report.ota_packages = self.find_ota_packages(device)
         if report.ota_packages:
@@ -952,29 +987,27 @@ class NokiaRescue:
                 StepOutcome(
                     "find update package",
                     "ok",
-                    f"{len(report.ota_packages)} package(s) already on the phone.",
-                    "HMD signed these, so recovery will accept them - run "
-                    "'ptransfer nokia --apply-ota' to use one.",
+                    f"{len(report.ota_packages)} zip file(s) on the phone that could be an update.",
+                    "Run 'ptransfer nokia --apply-ota' to check one and use it.",
                 )
             )
         else:
             report.steps.append(
-                StepOutcome("find update package", "info", "No downloaded update found on the phone.")
+                StepOutcome("find update package", "info", "No update package within reach of this PC.")
             )
 
         return report
 
 
 MODE_FOR = {
-    "Revert to the previous system": "fastboot (power off, hold Volume Down, connect USB)",
-    "Finish the interrupted update": "recovery (power off, hold Volume Up, then press and hold Power)",
+    "Revert to the previous system": "fastboot: " + FASTBOOT_KEYS,
+    "Finish the interrupted update": "recovery: " + RECOVERY_KEYS,
 }
 
 NEXT_STEPS = (
-    "Run 'ptransfer nokia --logs' with the phone in recovery - the crash log will say what is "
-    "actually failing, and that decides what comes next.\n"
-    "Do not factory reset yet. A phone that still reaches recovery or fastboot is usually "
-    "repairable with your data intact, and a reset ends that permanently."
+    READ_LOG_ON_PHONE + "\n"
+    "Do not factory reset yet: that ends any chance of getting your files. If nothing here works, ask "
+    "an HMD care centre, in writing, for a repair that does not erase the phone."
 )
 
 
@@ -990,11 +1023,10 @@ def _advice_after_failure(attempts: list[RepairAttempt]) -> str:
     skipped = [a for a in attempts if not a.performed]
 
     if not tried:
-        lines = ["Neither repair could run yet - each needs the phone in a particular mode:"]
+        lines = ["Neither repair could run. The reasons are above, and each needs the phone in a particular mode:"]
         for a in attempts:
-            mode = MODE_FOR.get(a.name, "a different mode")
-            lines.append(f"  {a.name.lower()} - {mode}")
-        lines.append("Get it into one of those and run this again.")
+            lines.append(f"  {a.name} - {MODE_FOR.get(a.name, 'a different mode')}")
+        lines += ["Get it into one of those and run this again.", "", NEXT_STEPS]
         return "\n".join(lines)
 
     if any(a.booted is None for a in tried):
@@ -1010,15 +1042,14 @@ def _advice_after_failure(attempts: list[RepairAttempt]) -> str:
             f"That did not fix it, but {names} has not been tried yet.",
             "To try it, put the phone in "
             + MODE_FOR.get(skipped[0].name, "the right mode")
-            + ", then run this again.",
+            + " Then run this again.",
             "",
             NEXT_STEPS,
         ]
         return "\n".join(lines)
 
     return (
-        "Neither going back nor going forward got it booting, so the update is not what is "
-        "wrong.\n" + NEXT_STEPS
+        "Neither going back nor going forward got it booting.\n" + NEXT_STEPS
     )
 
 

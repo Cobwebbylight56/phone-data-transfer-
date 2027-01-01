@@ -7,9 +7,13 @@ tests can swap in a fake runner.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
+import re
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
@@ -20,6 +24,16 @@ try:  # pragma: no cover - platform dependent
     _NO_WINDOW = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
 except AttributeError:  # pragma: no cover
     _NO_WINDOW = 0
+
+
+# The phone's PIN travels as ``input text`` / ``input keyevent``. The log file
+# records every command and gets shared when something goes wrong, so what was
+# typed must never reach it.
+_TYPED = re.compile(r"(input (?:text|keyevent)) .*", re.DOTALL)
+
+
+def loggable(args: "Sequence[str]") -> str:
+    return _TYPED.sub(r"\1 [hidden]", " ".join(args))
 
 
 class ToolError(RuntimeError):
@@ -58,30 +72,46 @@ class Runner:
         input_text: str | None = None,
         cwd: str | None = None,
     ) -> Result:
-        log.debug("run: %s", " ".join(args))
+        log.debug("run: %s", loggable(args))
+        cancel = _active_cancel.get()
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 list(args),
-                capture_output=True,
+                stdin=subprocess.PIPE if input_text is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
-                input=input_text,
                 cwd=cwd,
                 creationflags=_NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise ToolError(f"{args[0]!r} not found on PATH") from exc
-        except subprocess.TimeoutExpired as exc:
-            return Result(
-                args=args,
-                returncode=-1,
-                stdout=_decode(exc.stdout),
-                stderr=_decode(exc.stderr),
-                timed_out=True,
-            )
-        return Result(args, proc.returncode, proc.stdout or "", proc.stderr or "")
+
+        # With a cancel token in play, wait in short slices so that Stop works
+        # even while the command prints nothing at all.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        pending_input = input_text
+        while True:
+            left = None if deadline is None else max(0.0, deadline - time.monotonic())
+            wait = left if cancel is None else min(0.2, 0.2 if left is None else left)
+            try:
+                out, err = proc.communicate(pending_input, timeout=wait)
+                return Result(args, proc.returncode, out or "", err or "")
+            except subprocess.TimeoutExpired:
+                pending_input = None  # already handed over; sending it twice is an error
+                if cancel is not None and cancel.is_set():
+                    proc.kill()
+                    proc.communicate()
+                    raise Cancelled() from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    return Result(args, -1, out or "", err or "", timed_out=True)
+            except BaseException:  # Ctrl-C: do not leave adb copying behind us
+                proc.kill()
+                raise
 
     def run_bytes(self, args: Sequence[str], timeout: float | None = 30.0) -> tuple[int, bytes]:
         """Run a command and return stdout as raw bytes.
@@ -89,7 +119,7 @@ class Runner:
         Needed for anything binary - ``screencap -p`` emits a PNG, and decoding
         it as text mangles it beyond recovery.
         """
-        log.debug("run_bytes: %s", " ".join(args))
+        log.debug("run_bytes: %s", loggable(args))
         try:
             proc = subprocess.run(
                 list(args),
@@ -115,7 +145,7 @@ class Runner:
         Used for long operations (``adb pull`` of a whole card, sideload) where
         the user needs to see something happening.
         """
-        log.debug("stream: %s", " ".join(args))
+        log.debug("stream: %s", loggable(args))
         collected: list[str] = []
         try:
             proc = subprocess.Popen(
@@ -131,24 +161,41 @@ class Runner:
         except FileNotFoundError as exc:
             raise ToolError(f"{args[0]!r} not found on PATH") from exc
 
-        timer: threading.Timer | None = None
-        if timeout:
-            timer = threading.Timer(timeout, proc.kill)
-            timer.start()
+        cancel = cancel or _active_cancel.get()
+        finished = threading.Event()
+        timed_out = threading.Event()
+
+        def watchdog() -> None:
+            # Checking only when a line arrives would leave Stop dead for as
+            # long as adb stays silent, which is exactly when it gets pressed.
+            deadline = None if not timeout else time.monotonic() + timeout
+            while not finished.wait(0.2):
+                if cancel is not None and cancel.is_set():
+                    proc.kill()
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out.set()
+                    proc.kill()
+                    return
+
+        threading.Thread(target=watchdog, daemon=True).start()
         try:
             assert proc.stdout is not None
             for raw in proc.stdout:
                 line = raw.rstrip("\r\n")
                 collected.append(line)
                 on_line(line)
-                if cancel is not None and cancel.is_set():
-                    proc.kill()
-                    break
             proc.wait()
+        except BaseException:
+            proc.kill()
+            raise
         finally:
-            if timer is not None:
-                timer.cancel()
-        return Result(args, proc.returncode or 0, "\n".join(collected), "")
+            finished.set()
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        return Result(
+            args, proc.returncode or 0, "\n".join(collected), "", timed_out=timed_out.is_set()
+        )
 
 
 class Cancel:
@@ -166,6 +213,20 @@ class Cancel:
     def raise_if_cancelled(self) -> None:
         if self._event.is_set():
             raise Cancelled()
+
+    @contextlib.contextmanager
+    def active(self):
+        """Make this the token that every command started in this thread obeys."""
+        token = _active_cancel.set(self)
+        try:
+            yield self
+        finally:
+            _active_cancel.reset(token)
+
+
+_active_cancel: contextvars.ContextVar["Cancel | None"] = contextvars.ContextVar(
+    "ptransfer_cancel", default=None
+)
 
 
 class Cancelled(Exception):
@@ -210,10 +271,3 @@ class FakeRunner(Runner):
                 return 0, data
         return 1, b""
 
-
-def _decode(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", "replace")
-    return str(value)

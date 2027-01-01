@@ -18,6 +18,7 @@ wrong still leaves you holding your data.
 from __future__ import annotations
 
 import logging
+import shlex
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from pathlib import Path
 
 from .backup import SECTIONS, BackupEngine, BackupOptions, BackupReport
 from .devices import Device, DeviceManager, State
-from .manifest import safe_bundle_name
+from .manifest import bundle_path_for
 from .proc import Cancel, ToolError
 from .progress import Reporter, human_bytes
 from .restore import RestoreEngine, RestoreOptions, RestoreReport
@@ -60,7 +61,13 @@ class TransferReport:
 
     @property
     def ok(self) -> bool:
-        return not self.problems and self.backup is not None and self.restore is not None
+        return (
+            not self.problems
+            and self.backup is not None
+            and self.backup.ok
+            and self.restore is not None
+            and self.restore.ok
+        )
 
     def todo(self) -> list[str]:
         """What still needs a tap on the new phone."""
@@ -77,6 +84,9 @@ class TransferReport:
         if self.problems:
             out.append("Stopped:")
             out.extend(f"  {p}" for p in self.problems)
+            if self.bundle_path and self.backup is not None:
+                out.append("")
+                out.append(f"What was copied so far is kept at: {self.bundle_path}")
             return "\n".join(out)
 
         if self.backup is not None:
@@ -144,6 +154,9 @@ class TransferEngine:
                     "with USB debugging allowed."
                 )
 
+        if problems:
+            return problems  # the phones cannot be measured until they are ready
+
         needed = self.estimate_bytes()
         if needed:
             free = self.free_space(staging)
@@ -151,6 +164,12 @@ class TransferEngine:
                 problems.append(
                     f"Not enough room in {staging}: about {human_bytes(needed)} is needed and "
                     f"{human_bytes(free)} is free. Choose a drive with more space."
+                )
+            room = self.manager.adb.free_bytes(serial=self.target.serial or None)
+            if room and room < needed:
+                problems.append(
+                    f"Not enough room on the new phone: about {human_bytes(needed)} is needed and "
+                    f"{human_bytes(room)} is free. Free some space, or untick photos and files."
                 )
         return problems
 
@@ -162,7 +181,9 @@ class TransferEngine:
             return 0
         serial = self.source.serial or None
         root = adb.storage_root(serial)
-        res = adb.shell(f"du -s -k {root} 2>/dev/null | tail -n 1", serial, timeout=300)
+        # The trailing slash matters: /sdcard is a symlink, and du would
+        # otherwise measure the link instead of what it points at.
+        res = adb.shell(f"du -s -k {shlex.quote(root.rstrip('/') + '/')} 2>/dev/null | tail -n 1", serial, timeout=300)
         first = res.stdout.strip().split()
         if first and first[0].isdigit():
             return int(first[0]) * 1024
@@ -196,8 +217,12 @@ class TransferEngine:
             return result
 
         staging = Path(staging)
-        name = bundle_name or safe_bundle_name(self.source.label)
-        bundle = staging / (name if name.endswith(".ptbundle") else name + ".ptbundle")
+        if bundle_name:
+            bundle = staging / (bundle_name.removesuffix(".ptbundle") + ".ptbundle")
+        else:
+            bundle = bundle_path_for(staging, self.source.label, self.source.serial)
+            if bundle.exists():
+                self.report.status(f"Carrying on with the unfinished transfer in {bundle.name}")
         result.bundle_path = str(bundle)
 
         # 1. Old phone -> PC.
@@ -208,6 +233,15 @@ class TransferEngine:
             BackupOptions(sections=options.sections, verify=options.verify),
         )
 
+        if not result.backup.complete:
+            stopped = next(s for s in result.backup.sections.values() if s.status == "failed" and s.message)
+            result.problems.append(
+                f"Reading the old phone did not finish: {stopped.message}. Nothing was written to "
+                "the new phone. Start the transfer again and it carries on from here."
+            )
+            result.seconds = time.time() - started
+            return result
+
         if not any(s.succeeded for s in result.backup.sections.values()):
             result.problems.append(
                 "Nothing could be read off the old phone, so there is nothing to write to the "
@@ -215,8 +249,6 @@ class TransferEngine:
             )
             result.seconds = time.time() - started
             return result
-
-        self.cancel.raise_if_cancelled()
 
         # 2. PC -> new phone.
         self.report.start_section("transfer", f"Writing to {self.target.label}")
@@ -231,13 +263,18 @@ class TransferEngine:
             ),
         )
 
-        if not options.keep_bundle:
+        # The staging copy may be the only good copy of something the new phone
+        # refused, so a request to delete it stands only if nothing went wrong.
+        if not options.keep_bundle and not result.ok:
+            self.report.warn("Keeping the copy on this PC, because not everything reached the new phone.")
+        elif not options.keep_bundle:
             self.report.status("Removing the staging copy")
             shutil.rmtree(bundle, ignore_errors=True)
             result.bundle_path = ""
 
         result.seconds = time.time() - started
-        self.report.done(f"Transfer finished in {result.seconds / 60:.0f} minutes")
+        word = "finished" if result.ok else "ended with problems"
+        self.report.done(f"Transfer {word} after {result.seconds / 60:.0f} minutes")
         return result
 
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+import time
 import shutil
 from dataclasses import dataclass
 
@@ -85,20 +86,12 @@ class Frame:
 
 
 def escape_input_text(text: str) -> str:
-    """Make a string safe for ``input text``.
+    """``input text`` reads %s as a space. Everything else goes as it is.
 
-    ``input text`` splits on spaces, so a space has to arrive as ``%s``, and
-    the shell metacharacters have to survive the trip through ``adb shell``.
+    Quoting for the phone's shell is the caller's job, done once by shlex:
+    adding backslashes here as well would type the backslashes.
     """
-    out = []
-    for ch in text:
-        if ch == " ":
-            out.append("%s")
-        elif ch in "\\\"'`$&|;<>()*?[]#~":
-            out.append("\\" + ch)
-        else:
-            out.append(ch)
-    return "".join(out)
+    return text.replace(" ", "%s")
 
 
 class PhoneScreen:
@@ -212,12 +205,9 @@ class PhoneScreen:
     # --- lock screen ------------------------------------------------------
     def is_locked(self) -> bool | None:
         """True/False, or None when the phone will not say."""
-        res = self.adb.shell(
-            "dumpsys window 2>/dev/null | grep -m2 -E 'mDreamingLockscreen|isStatusBarKeyguard|mShowingLockscreen'",
-            self.serial,
-            timeout=20,
-        )
-        return parse_lock_state(res.output)
+        trust = self.adb.shell("dumpsys trust", self.serial, timeout=20)
+        window = self.adb.shell("dumpsys window policy", self.serial, timeout=20)
+        return parse_lock_state(trust.output + "\n" + window.output)
 
     def wake(self) -> bool:
         return self.key("wakeup")
@@ -248,7 +238,13 @@ class PhoneScreen:
             return "Could not send the passcode to the phone."
         self.key("enter")
 
+        # The phone takes a moment to check it and slide the lock screen away.
         locked = self.is_locked()
+        for _ in range(5):
+            if locked is not True:
+                break
+            time.sleep(0.5)
+            locked = self.is_locked()
         if locked is False:
             return "Unlocked."
         if locked is True:
@@ -272,11 +268,22 @@ def parse_wm_size(text: str) -> ScreenSize:
 
 
 def parse_lock_state(text: str) -> bool | None:
-    low = text.lower()
-    for key in ("mdreaminglockscreen", "isstatusbarkeyguard", "mshowinglockscreen"):
-        m = re.search(key + r"\s*=\s*(true|false)", low)
+    """Read the lock state out of ``dumpsys trust`` and ``dumpsys window policy``.
+
+    The current user's ``deviceLocked`` answers the real question - is a PIN
+    needed? The window fields follow, because they also catch a swipe-only
+    lock screen. None means the phone did not say, which is not "unlocked".
+    """
+    for line in text.splitlines():
+        m = re.search(r"\(current\).*\bdeviceLocked=([01])", line)
+        if m and m.group(1) == "1":
+            return True
+    for pattern in (r"\bmIsShowing=(true|false)", r"^\s*showing=(true|false)", r"\bmDreamingLockscreen=(true|false)"):
+        m = re.search(pattern, text, re.MULTILINE)
         if m:
             return m.group(1) == "true"
+    if re.search(r"\(current\).*\bdeviceLocked=0", text):
+        return False
     return None
 
 
@@ -304,11 +311,8 @@ def scrcpy_path() -> str | None:
 
 
 SECURE_SCREEN_HINT = (
-    "The picture is black because Android refuses to screenshot this screen. The lock screen "
-    "keypad is marked secure, and so are banking apps and video services - screencap returns "
-    "black rather than the contents.\n\n"
-    "You can still type your PIN: put it in the box below and press Unlock. The keystrokes "
-    "arrive even though you cannot see the keypad.\n\n"
-    "To actually see the lock screen, use scrcpy - it mirrors the display itself instead of "
-    "asking for a screenshot, so secure screens come through. Press 'Get scrcpy' to install it."
+    "The picture is black because Android hides this screen from every PC program - the PIN "
+    "keypad, banking apps and video services all do it. Nothing is broken.\n\n"
+    "Type your PIN in the box below and press 'Wait, unlock & mirror'. It reaches the phone even "
+    "though you cannot see the keypad, and the picture comes back once the phone is unlocked."
 )

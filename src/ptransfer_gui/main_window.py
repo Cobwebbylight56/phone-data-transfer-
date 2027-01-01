@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QThreadPool, Qt, QTimer
@@ -25,9 +26,16 @@ from ptransfer.authorize import Authorizer
 from ptransfer.backup import BackupEngine, BackupOptions
 from ptransfer.devices import Device, DeviceManager
 from ptransfer.logging_setup import log_file
-from ptransfer.mirror import ScrcpySession, choose_backend, explain_failure
+from ptransfer.mirror import (
+    OTG_FAILED,
+    ScrcpySession,
+    choose_backend,
+    explain_failure,
+    scrcpy_env,
+    start_otg,
+)
 from ptransfer.nokia import NokiaRescue
-from ptransfer.platform_tools import discover, download_platform_tools, download_scrcpy
+from ptransfer.platform_tools import discover, download_platform_tools, download_scrcpy, user_data_dir
 from ptransfer.progress import Event, Reporter
 from ptransfer.recovery import RescueEngine, diagnose
 from ptransfer.restore import RestoreEngine, RestoreOptions
@@ -65,6 +73,7 @@ class MainWindow(QMainWindow):
         self.phone_screen: PhoneScreen | None = None
         self.streamer: FrameStreamer | None = None
         self.scrcpy: ScrcpySession | None = None
+        self.otg: subprocess.Popen | None = None
 
         central = QWidget()
         layout = QHBoxLayout(central)
@@ -131,6 +140,7 @@ class MainWindow(QMainWindow):
 
         self.screen_page.start_requested.connect(self.start_mirroring)
         self.screen_page.stop_requested.connect(self.stop_mirroring)
+        self.screen_page.cancel_requested.connect(self.cancel_job)
         self.screen_page.tap_requested.connect(lambda x, y: self._screen_do(lambda s: s.tap(x, y)))
         self.screen_page.swipe_requested.connect(
             lambda x1, y1, x2, y2: self._screen_do(lambda s: s.swipe(x1, y1, x2, y2))
@@ -141,10 +151,11 @@ class MainWindow(QMainWindow):
         self.screen_page.wait_unlock_requested.connect(self.guided_unlock_and_mirror)
         self.screen_page.scrcpy_button.clicked.connect(self.launch_scrcpy)
         self.screen_page.get_scrcpy_button.clicked.connect(self.install_scrcpy)
+        self.screen_page.otg_button.clicked.connect(self.start_keyboard_only)
 
     def _switch_page(self, row: int) -> None:
         self.stack.setCurrentIndex(row)
-        if row == 0 and self._ready:
+        if row == 0 and self._ready and self.current_job is None and not self._otg_running():
             self.rescan()
 
     def _device_selected(self, device: Device) -> None:
@@ -182,6 +193,10 @@ class MainWindow(QMainWindow):
     def _run(self, fn, on_finished, page=None, **kwargs) -> None:
         if self.current_job is not None:
             QMessageBox.information(self, "Busy", "Something is already running. Wait for it or stop it first.")
+            return
+        if self._otg_running():
+            # Any adb command would take the phone away from it.
+            self._say_otg_is_on()
             return
         job = Job(fn, **kwargs)
         self.current_job = job
@@ -244,7 +259,10 @@ class MainWindow(QMainWindow):
             body = report.as_text()
             if todo:
                 body = "Finish these on the new phone:\n\n" + "\n".join(todo)
-            QMessageBox.information(self, "Transfer finished", body[:2000])
+            if report.ok:
+                QMessageBox.information(self, "Transfer finished", body[:2000])
+            else:
+                QMessageBox.warning(self, "Not everything was copied", report.as_text()[:2000])
 
         self._run(work, done, page=self.transfer_page)
 
@@ -269,13 +287,20 @@ class MainWindow(QMainWindow):
             for line in report.summary_lines():
                 self.backup_page.append(line)
             self.backup_page.append(f"\nSaved to {report.bundle_path}")
-            self.statusBar().showMessage("Backup finished")
-            QMessageBox.information(
-                self,
-                "Backup finished",
-                f"Saved to:\n{report.bundle_path}\n\n"
-                + ("\n".join(report.warnings[:4]) if report.warnings else "No problems reported."),
-            )
+            where = f"Saved to:\n{report.bundle_path}\n\n"
+            notes = "\n\n".join(report.warnings[:4])
+            partial = any(s.status == "partial" for s in report.sections.values())
+            if not report.complete:
+                title = "Backup not finished"
+                notes = (notes + "\n\n" if notes else "") + "Start it again to carry on where it stopped."
+            elif not report.ok or partial:
+                title = "Backup finished, but not everything was copied"
+            else:
+                title = "Backup finished"
+                notes = notes or "Every file was copied."
+            self.statusBar().showMessage(title)
+            show = QMessageBox.information if title == "Backup finished" else QMessageBox.warning
+            show(self, title, where + notes)
 
         self._run(work, done, page=self.backup_page)
 
@@ -296,7 +321,15 @@ class MainWindow(QMainWindow):
                     for s in pending
                 )
                 QMessageBox.information(self, "Finish on the phone", text)
-            self.statusBar().showMessage("Restore finished")
+            if report.ok:
+                self.statusBar().showMessage("Restore finished")
+                return
+            title = "Restore finished with problems" if report.complete else "Restore not finished"
+            self.statusBar().showMessage(title)
+            bad = [s for s in report.steps.values() if s.status in ("failed", "partial", "pending")]
+            QMessageBox.warning(
+                self, title, "\n\n".join(f"{s.name}: {s.message or s.status}" for s in bad)[:2000] or title
+            )
 
         self._run(work, done, page=self.restore_page)
 
@@ -330,8 +363,11 @@ class MainWindow(QMainWindow):
             engine = RescueEngine(self.manager, reporter, cancel)
             return engine.sideload(device, zip_path)
 
-        def done(message):
+        def done(result):
+            worked, message = result
             self.rescue_page.append(message)
+            if not worked:
+                QMessageBox.warning(self, "The update was not installed", message)
 
         self._run(work, done, page=self.rescue_page)
 
@@ -343,6 +379,8 @@ class MainWindow(QMainWindow):
         except ScreenUnavailable as exc:
             self.screen_page.show_error(str(exc))
             return
+        if self.streamer is not None or self.scrcpy is not None:
+            self.stop_mirroring()  # one picture at a time: this may be the other phone
 
         # Always keep a PhoneScreen around: the unlock box and the phone
         # buttons use it whichever backend is drawing the picture.
@@ -373,47 +411,43 @@ class MainWindow(QMainWindow):
             self._start_screenshot_mirror(device)
             return
 
-        self.scrcpy = ScrcpySession(
+        session = ScrcpySession(
             path=path,
             serial=device.serial or None,
             borderless=True,
             tools=self.manager.tools,
         )
-        if not self.scrcpy.start():
-            self.screen_page.show_error(self.scrcpy.error)
+        if not session.start():
+            self.screen_page.show_error(session.error)
             self._start_screenshot_mirror(device)
             return
 
+        self.scrcpy = session
         self.screen_page.set_streaming(True)
         self.screen_page.show_status("Starting the live mirror…")
 
-        def wait(reporter: Reporter, cancel):
-            return self.scrcpy.wait_for_window(timeout=25)
-
         def done(hwnd: int) -> None:
-            if not hwnd:
-                # scrcpy died, or this is not Windows: say why, keep whatever
-                # window it managed to open, and fall back if it is gone.
-                message = explain_failure(self.scrcpy.error or self.scrcpy.read_output())
-                if self.scrcpy.running:
+            if self.scrcpy is not session:
+                return  # stopped, or replaced, while we were waiting
+            if hwnd:
+                if not self.screen_page.embed(hwnd):
+                    self.screen_page.show_status("The live picture is in its own window.")
+                else:
                     self.screen_page.show_status(
-                        "scrcpy is running in its own window - it could not be embedded here, "
-                        "but it works the same."
+                        "Live picture. If it is black, the phone is asking for its PIN: type it below."
                     )
-                    return
-                self.screen_page.show_error(f"{message}\n\nFalling back to screenshots.")
-                self.scrcpy.stop()
-                self._start_screenshot_mirror(device)
                 return
+            if session.running:
+                self.screen_page.show_status("The live picture is in its own window.")
+                return
+            message = explain_failure(session.error or session.read_output())
+            self.screen_page.show_error(f"{message}\n\nFalling back to screenshots.")
+            session.stop()
+            self.scrcpy = None
+            self._start_screenshot_mirror(device)
 
-            if self.screen_page.embed(hwnd):
-                self.screen_page.show_status(
-                    "Live mirror. The lock screen shows here too - click and type straight into it."
-                )
-            else:
-                self.screen_page.show_status("scrcpy is running in its own window.")
-
-        self._run(wait, done)
+        # Not the single-job slot: looking at a phone has to work while it copies.
+        self._fire(lambda: session.wait_for_window(timeout=25), done)
 
     def _start_screenshot_mirror(self, device: Device) -> None:
         interval = 150 if self.screen_page.smooth_check.isChecked() else 400
@@ -465,7 +499,7 @@ class MainWindow(QMainWindow):
         self._run(work, done)
 
     def install_scrcpy(self) -> None:
-        """Download scrcpy - the only way to see a secure screen like the keypad."""
+        """Download scrcpy, which gives the smooth live picture."""
 
         def work(reporter: Reporter, cancel):
             reporter.status("Downloading scrcpy…")
@@ -493,11 +527,58 @@ class MainWindow(QMainWindow):
         if self.selected is not None and self.selected.serial:
             args += ["-s", self.selected.serial]
         try:
-            subprocess.Popen(args)
+            subprocess.Popen(args, env=scrcpy_env(self.manager.tools))
         except OSError as exc:
             QMessageBox.warning(self, "Could not start scrcpy", str(exc))
             return
         self.screen_page.show_status("scrcpy launched in its own window.")
+
+    # --- keyboard and mouse without USB debugging -----------------------
+    def _otg_running(self) -> bool:
+        return self.otg is not None and self.otg.poll() is None
+
+    def _say_otg_is_on(self) -> None:
+        self.screen_page.show_error(
+            "Keyboard and mouse mode is on, and only one thing can use the phone at a time. Close its "
+            "window first."
+        )
+
+    def start_keyboard_only(self) -> None:
+        path = scrcpy_path()
+        if path is None or self._otg_running():
+            return
+        if self.current_job is not None:
+            QMessageBox.information(self, "Busy", "Wait for the copy to finish first: this would interrupt it.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Keyboard and mouse only",
+            "This sends your PC's keyboard and mouse to the phone. It works without USB debugging, but "
+            "shows no picture. Plug in only the phone you want to control.\n\n"
+            "Press the left Alt key to get your mouse back. Start?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self.streamer is not None or self.scrcpy is not None:
+            self.stop_mirroring()
+
+        def launch():
+            process = start_otg(path, self.manager.adb)
+            time.sleep(6)  # it gives up within a few seconds when it cannot get the phone
+            return process
+
+        def done(process) -> None:
+            self.otg = process
+            if process.poll() is None:
+                self.screen_page.show_status("Your keyboard and mouse now go to the phone. Left Alt frees the mouse.")
+                return
+            self.otg = None
+            if process.returncode:
+                self.screen_page.show_error("Keyboard and mouse mode did not start.")
+                QMessageBox.warning(self, "Keyboard and mouse only", OTG_FAILED)
+
+        self.screen_page.show_status("Connecting your keyboard and mouse…")
+        self._fire(launch, done)
 
     def _fire(self, fn, on_done=None) -> None:
         """Run a short action without taking the single-job slot.
@@ -505,6 +586,9 @@ class MainWindow(QMainWindow):
         Taps and keystrokes arrive far faster than one at a time, and routing
         them through _run made a second tap pop a 'Busy' dialog.
         """
+        if self._otg_running():
+            self._say_otg_is_on()
+            return
         job = Job(lambda reporter, cancel: fn())
         if on_done is not None:
             job.signals.finished.connect(on_done)
@@ -539,74 +623,47 @@ class MainWindow(QMainWindow):
         This does not need mirroring to be running first - it drives the phone
         over adb directly, which is the whole point for a screen you cannot see.
         """
+        # No phone picked is fine: one that is still starting is not listed yet.
         device = self.selected or self.screen_page.device
-        if device is None:
-            self.screen_page.show_error("Pick a phone on the Phones tab first.")
-            return
-
-        serial = device.serial or None
+        serial = (device.serial if device else "") or None
 
         def work(reporter: Reporter, cancel):
             flow = UnlockFlow(self.manager, serial, reporter, cancel)
-            return flow.wait_unlock_and_prepare(credential, numeric, timeout=300)
+            result = flow.wait_unlock_and_prepare(credential, numeric, timeout=900)
+            # Looked up again here because it may have only just come online.
+            return result, self._online_device(serial) if result.can_mirror else None
 
-        def done(result) -> None:
+        def done(outcome) -> None:
+            result, fresh = outcome
             self.screen_page.show_status(result.message)
-            if then_mirror and result.can_mirror:
+            if then_mirror and fresh is not None:
+                self._device_selected(fresh)
                 self.screen_page.show_status(result.message + "  Opening the mirror…")
-                # Re-fetch the device: it may have only just come online.
-                fresh = self._device_by_serial(serial) or device
                 self.start_mirroring(fresh)
 
         self.screen_page.show_status("Waiting for the phone…")
         self._run(work, done, page=self.screen_page)
 
-    def _device_by_serial(self, serial: str | None) -> Device | None:
-        if not serial:
-            return None
-        try:
-            for d in self.manager.scan(deep=False):
-                if d.serial == serial:
-                    return d
-        except Exception:
-            pass
+    def _online_device(self, serial: str | None) -> Device | None:
+        for d in self.manager.scan(deep=False):
+            if d.state.can_transfer and (not serial or d.serial == serial):
+                return d
         return None
 
     def run_nokia_action(self, device: Device, action: str) -> None:
         def work(reporter: Reporter, cancel):
             rescue = NokiaRescue(self.manager, reporter, cancel)
             if action == "guided":
-                return rescue.guided_rescue(device, Path.home()).as_text()
-            if action == "logs":
-                text = rescue.read_recovery_log(device)
-                if not text:
-                    return (
-                        "No crash log reachable. The phone has to be in recovery mode for this:\n"
-                        "power it off, hold Volume Up, then press and hold Power."
-                    )
-                findings = rescue.analyse_log(text)
-                if not findings:
-                    return "Log retrieved, but nothing in it matches a known failure.\n\n" + text[-2000:]
-                lines = ["What the phone says went wrong:", ""]
-                for f in findings:
-                    lines.append(f"  [{f.severity}] {f.meaning}")
-                    lines.append(f"      -> {f.next_step}")
-                return "\n".join(lines)
+                return rescue.guided_rescue(device).as_text()
             if action == "switch-slot":
                 outcome = rescue.switch_slot(device)
                 text = f"{outcome.status}: {outcome.message}"
                 return text + (f"\n  {outcome.detail}" if outcome.detail else "")
             if action == "fix-bootloop":
-                session = rescue.repair_boot_loop(device, workdir=Path.home())
+                session = rescue.repair_boot_loop(device, workdir=user_data_dir() / "updates")
                 return session.as_text()
             if action == "undo-slot":
                 outcome = rescue.undo_slot_switch(device)
-                return f"{outcome.status}: {outcome.message}\n  {outcome.detail}"
-            if action == "find-ota":
-                packages = rescue.find_ota_packages(device)
-                if not packages:
-                    return "No update package found on the phone."
-                outcome = rescue.apply_ota_from_device(device, packages[0], Path.home())
                 return f"{outcome.status}: {outcome.message}\n  {outcome.detail}"
             return f"Unknown action {action}"
 
@@ -618,13 +675,14 @@ class MainWindow(QMainWindow):
         self._run(work, done, page=self.rescue_page)
 
     def do_reboot(self, device: Device, target: str) -> None:
-        engine = RescueEngine(self.manager)
-        self.rescue_page.append(engine.reboot(device, target))
+        self._run(lambda reporter, cancel: RescueEngine(self.manager).reboot(device, target), self.rescue_page.append)
 
     def do_restart_adb(self) -> None:
-        engine = RescueEngine(self.manager)
-        self.rescue_page.append(engine.restart_adb())
-        self.rescan()
+        def done(message: str) -> None:
+            self.rescue_page.append(message)
+            self.rescan()
+
+        self._run(lambda reporter, cancel: RescueEngine(self.manager).restart_adb(), done)
 
     # --- window -------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming

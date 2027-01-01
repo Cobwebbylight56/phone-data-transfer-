@@ -27,8 +27,8 @@ RESTORE_SECTIONS = {
     "media": "Photos, videos and files",
     "apps": "Install the apps (APKs)",
     "contacts": "Contacts (one tap to confirm on the phone)",
-    "sms": "Text messages (needs the companion app)",
-    "calls": "Call log (needs the companion app)",
+    "sms": "Text messages (finish with the free SMS Backup & Restore app)",
+    "calls": "Call log (finish with the same app)",
 }
 
 

@@ -42,7 +42,8 @@ def test_recovery_mode_warns_about_the_factory_reset_trap():
     assert d.severity == "soft-brick"
     assert d.profile.key == "nokia"
     assert any("factory reset" in w.lower() for w in d.warnings)
-    assert d.steps[0].action == "extract-from-recovery"
+    assert d.steps[0].action == "reboot-system"
+    assert d.steps[-1].action != "reboot-system"
 
 
 def test_bootloader_locked_phone_is_told_not_to_unlock():
@@ -161,3 +162,21 @@ def test_extraction_gives_up_cleanly_without_an_adb_shell():
 )
 def test_encrypted_name_heuristic(listing, expected):
     assert _looks_encrypted(listing) is expected
+
+
+def test_files_that_are_not_updates_are_refused(tmp_path):
+    import zipfile
+
+    from ptransfer.recovery import ota_problem
+
+    good, photos, broken = tmp_path / "ota.zip", tmp_path / "photos.zip", tmp_path / "half.zip"
+    with zipfile.ZipFile(good, "w") as z:
+        z.writestr("payload.bin", "x")
+    with zipfile.ZipFile(photos, "w") as z:
+        z.writestr("holiday.jpg", "x")
+    broken.write_bytes(good.read_bytes()[:20])
+
+    assert ota_problem(good) == ""
+    assert "not an Android update" in ota_problem(photos)
+    assert "damaged" in ota_problem(broken)
+    assert "does not exist" in ota_problem(tmp_path / "none.zip")

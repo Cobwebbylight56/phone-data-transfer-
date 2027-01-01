@@ -232,15 +232,15 @@ def test_advice_when_neither_could_even_run():
     # Phone in an unknown state: neither experiment applies.
     session = NokiaRescue(manager(FakeRunner())).repair_boot_loop(nokia(State.UNKNOWN), timeout=0.2)
     assert not session.fixed
-    assert "fastboot (power off, hold Volume Down" in session.advice
-    assert "recovery (power off, hold Volume Up" in session.advice
+    assert "Volume Down + Power" in session.advice
+    assert "choose Recovery mode" in session.advice
 
 
 def test_advice_after_a_real_failure_points_at_the_log_and_warns_off_a_reset():
     phone = Phone([""] * 60, boot_completed=False)
     session = NokiaRescue(manager(phone)).repair_boot_loop(nokia(), timeout=0.2)
 
-    assert "--logs" in session.advice
+    assert "View recovery logs" in session.advice
     assert "Do not factory reset yet" in session.advice
 
 

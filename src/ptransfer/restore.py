@@ -5,9 +5,9 @@ Three different kinds of restore, because Android treats them differently:
 * **Direct** - files and APKs. adb pushes them, done.
 * **Assisted** - contacts. The vCard is placed on the phone and the Contacts
   app imports it; one tap from the user.
-* **Companion-only** - SMS/MMS and call logs. Android only lets the current
-  default SMS app write to the message store, so a PC cannot do it at all.
-  The companion app can, once you make it the default SMS app for a minute.
+* **Through an app** - messages and call logs. Android only lets the current
+  default SMS app write to the message store, so they are left on the phone in
+  the format a free, widely used app imports.
 
 Anything claiming to restore messages over USB without an app on the phone is
 either rooting it or lying.
@@ -18,12 +18,14 @@ from __future__ import annotations
 import json
 import logging
 import posixpath
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .adb import Adb
-from .backup import COMPANION_PACKAGE
+from .content import calls_to_xml, sms_to_xml
+from .copyplan import CopyPlan, batches, loose_plan, plan_copy, under
 from .manifest import Bundle
 from .proc import Cancel, Cancelled
 from .progress import Reporter, human_bytes
@@ -31,6 +33,8 @@ from .progress import Reporter, human_bytes
 log = logging.getLogger(__name__)
 
 STAGING_DIR = "/sdcard/Download/ptransfer"
+# Where a file goes when the new phone already has a different one by that name.
+ASIDE_DIR = f"{STAGING_DIR}/from-old-phone"
 
 
 @dataclass
@@ -38,7 +42,6 @@ class RestoreOptions:
     sections: tuple[str, ...] = ("media", "apps", "contacts", "sms", "calls")
     media_target: str = "/sdcard"
     install_apps: bool = True
-    overwrite: bool = False
 
 
 @dataclass
@@ -55,6 +58,14 @@ class RestoreStep:
 class RestoreReport:
     steps: dict[str, RestoreStep] = field(default_factory=dict)
     seconds: float = 0.0
+    complete: bool = True  # False when it was stopped part-way
+
+    @property
+    def ok(self) -> bool:
+        """Everything a PC can do was done; the phone may still want a few taps."""
+        return self.complete and all(
+            s.status not in ("failed", "partial", "pending") for s in self.steps.values()
+        )
 
     @property
     def needs_user(self) -> list[RestoreStep]:
@@ -110,7 +121,8 @@ class RestoreEngine:
                 self.cancel.raise_if_cancelled()
                 step = handlers[name](bundle, options)
             except Cancelled:
-                result.steps[name] = RestoreStep(name, "failed", "cancelled by user")
+                result.complete = False
+                result.steps[name] = RestoreStep(name, "failed", "stopped by you")
                 break
             except Exception as exc:
                 log.exception("restore step %s failed", name)
@@ -118,7 +130,8 @@ class RestoreEngine:
             result.steps[name] = step
 
         result.seconds = time.time() - started
-        self.report.done(f"Restore finished in {result.seconds:.0f}s")
+        word = "finished" if result.complete else "stopped part-way"
+        self.report.done(f"Restore {word} after {result.seconds:.0f}s")
         return result
 
     # --- steps --------------------------------------------------------
@@ -126,57 +139,118 @@ class RestoreEngine:
         if not bundle.media_dir.exists():
             return RestoreStep("media", "skipped", "no media in this bundle")
 
-        tops = sorted(p for p in bundle.media_dir.iterdir())
-        if not tops:
+        sizes = {
+            p.relative_to(bundle.media_dir).as_posix(): p.stat().st_size
+            for p in bundle.media_dir.rglob("*")
+            if p.is_file()
+        }
+        if not sizes:
             return RestoreStep("media", "skipped", "no media in this bundle")
 
-        total = sum(p.stat().st_size for p in bundle.media_dir.rglob("*") if p.is_file())
-        self.report.status(f"Copying {human_bytes(total)} to the phone")
-        pushed_bytes = 0
-        failures: list[str] = []
+        # The new phone may already be in use. What it has stays as it is:
+        # identical files are skipped, and where the names clash but the files
+        # differ, the old phone's copy goes into a folder of its own.
+        self.report.status("Checking what is already on the new phone")
+        present = self._sizes_on_phone(options.media_target)
+        aside_present = self._sizes_on_phone(ASIDE_DIR)
+        clashes = {r for r, size in sizes.items() if r in present and present[r] not in (-1, size)}
+        wanted = [r for r in sizes if r not in present]
+        aside = [r for r in clashes if aside_present.get(r) != sizes[r]]
 
-        for top in tops:
-            self.cancel.raise_if_cancelled()
-            size = (
-                top.stat().st_size
-                if top.is_file()
-                else sum(p.stat().st_size for p in top.rglob("*") if p.is_file())
+        total = sum(sizes[r] for r in wanted) + sum(sizes[r] for r in aside)
+        self.report.status(f"Copying {len(wanted) + len(aside)} files ({human_bytes(total)}) to the phone")
+        self._sent = 0
+        self._push(plan_copy(sizes, wanted), wanted, sizes, bundle.media_dir, options.media_target, total)
+        if aside:
+            self._push(loose_plan(aside), aside, sizes, bundle.media_dir, ASIDE_DIR, total)
+
+        # Check against the phone itself: adb's exit code cannot say which
+        # files of a folder made it.
+        missing = self._not_arrived(wanted, sizes, options.media_target)
+        if missing:
+            self.report.status(f"Going back for {len(missing)} files that did not arrive")
+            self._push(loose_plan(missing), missing, sizes, bundle.media_dir, options.media_target, total)
+            missing = self._not_arrived(wanted, sizes, options.media_target)
+        if aside:
+            missing += self._not_arrived(aside, sizes, ASIDE_DIR)
+
+        # Modern Android indexes new files itself; asking for a scan makes sure
+        # the gallery has them. Older builds have no such call and ignore it.
+        self.adb.shell(
+            "content call --uri content://media --method scan_volume --arg external_primary",
+            self.serial,
+            timeout=300,
+        )
+
+        step = RestoreStep("media", "ok", files=len(sizes) - len(missing), bytes=total)
+        if clashes:
+            step.message = (
+                f"{len(clashes)} files had the same name as a different file on the new phone; "
+                "both were kept, and the old phone's copies are in Download/ptransfer/from-old-phone"
             )
-            self.report.status(f"Copying {top.name} ({human_bytes(size)})")
-            remote = posixpath.join(options.media_target, top.name)
+        if missing:
+            step.status = "partial" if step.files else "failed"
+            step.message = f"{len(missing)} files did not reach the new phone"
+            step.todo = missing[:10]
+        return step
+
+    def _sizes_on_phone(self, folder: str) -> dict[str, int]:
+        if not self.adb.shell(f"[ -d {shlex.quote(folder + '/')} ]", self.serial, timeout=30).ok:
+            return {}
+        files, _ = self.adb.list_files(folder, self.serial)
+        return {f.relative_to(folder): f.size for f in files}
+
+    def _not_arrived(self, rels: list[str], sizes: dict[str, int], folder: str) -> list[str]:
+        on_phone = self._sizes_on_phone(folder)
+        return [r for r in rels if on_phone.get(r) not in (sizes[r], -1)]
+
+    def _push(
+        self,
+        plan: CopyPlan,
+        wanted: list[str],
+        sizes: dict[str, int],
+        local_root: Path,
+        remote_root: str,
+        total: int,
+    ) -> None:
+        def push(sources: list[str], parent: str, label: str, size: int) -> None:
+            self.cancel.raise_if_cancelled()
+            dest = posixpath.join(remote_root, parent) if parent else remote_root
+            made = self.adb.shell(f"mkdir -p {shlex.quote(dest + '/')}", self.serial)
+            if not made.ok:
+                log.warning("mkdir %s: %s", dest, made.output.strip()[:200])
+            self.report.status(f"Copying {label} ({human_bytes(size)})")
 
             def on_line(line: str) -> None:
                 if "%]" in line:
                     self.report.progress(
-                        min(1.0, pushed_bytes / total) if total else -1,
+                        min(1.0, self._sent / total) if total else -1,
                         line.strip()[-70:],
-                        done_bytes=pushed_bytes,
+                        done_bytes=self._sent,
                         total_bytes=total,
                     )
 
-            res = self.adb.push(str(top), remote, self.serial, on_line=on_line, cancel=self.cancel)
+            # The trailing slash, and naming the *parent* folder, are what stop
+            # adb creating DCIM/DCIM when the phone already has a DCIM.
+            res = self.adb.push(sources, dest + "/", self.serial, on_line=on_line, cancel=self.cancel)
             if not res.ok:
-                failures.append(f"{top.name}: {res.output.strip()[:120]}")
-            pushed_bytes += size
-
-        # On Android 10+ files pushed through adb are indexed automatically;
-        # on older builds the gallery needs a nudge.
-        self.adb.shell(
-            "am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///sdcard "
-            "--receiver-include-background",
-            self.serial,
-            timeout=30,
-        )
-
-        if failures:
-            return RestoreStep(
-                "media",
-                "partial",
-                f"{len(failures)} folders had problems",
-                bytes=pushed_bytes,
-                todo=failures[:10],
+                log.warning("push of %s: %s", label, res.output.strip()[-300:])
+            self._sent = min(total, self._sent + size)
+            self.report.progress(
+                self._sent / total if total else -1,
+                f"{label} done",
+                done_bytes=self._sent,
+                total_bytes=total,
+                throttle=0,
             )
-        return RestoreStep("media", "ok", bytes=pushed_bytes)
+
+        for folder in plan.folders:
+            size = sum(sizes[r] for r in under(folder, wanted))
+            push([str(local_root / folder)], posixpath.dirname(folder), folder, size)
+        for parent, rels in plan.loose.items():
+            for batch in batches(str(local_root / r) for r in rels):
+                size = sum(Path(p).stat().st_size for p in batch)
+                push(batch, parent, parent or "loose files", size)
 
     def _restore_apps(self, bundle: Bundle, options: RestoreOptions) -> RestoreStep:
         index_path = bundle.apps_dir / "apps.json"
@@ -218,15 +292,6 @@ class RestoreEngine:
         if not res.ok:
             return RestoreStep("contacts", "failed", res.output.strip()[:200])
 
-        if self._companion_present():
-            r = self.adb.shell(
-                "am start -n {}/.ImportActivity --es file {} --es kind contacts".format(COMPANION_PACKAGE, remote),
-                self.serial,
-                timeout=30,
-            )
-            if r.ok and "Error" not in r.output:
-                return RestoreStep("contacts", "needs-user", "Confirm the import in the companion app on the phone.")
-
         return RestoreStep(
             "contacts",
             "needs-user",
@@ -235,72 +300,52 @@ class RestoreEngine:
             bytes=vcf.stat().st_size,
             todo=[
                 "On the phone: Contacts > Settings (or the three-dot menu) > Import",
-                f"Choose 'from .vcf file' and pick Download/ptransfer/contacts.vcf",
+                "Choose 'from .vcf file' and pick Download/ptransfer/contacts.vcf",
             ],
         )
 
     def _restore_messages(self, bundle: Bundle, options: RestoreOptions) -> RestoreStep:
-        sms = bundle.data_dir / "sms.json"
-        if not sms.exists():
-            return RestoreStep("sms", "skipped", "no messages in this bundle")
-
-        self.adb.shell(f"mkdir -p {STAGING_DIR}", self.serial)
-        remote = f"{STAGING_DIR}/sms.json"
-        self.adb.push(str(sms), remote, self.serial)
-
-        if self._companion_present():
-            self.adb.shell(
-                f"am start -n {COMPANION_PACKAGE}/.ImportActivity --es file {remote} --es kind sms",
-                self.serial,
-                timeout=30,
-            )
-            return RestoreStep(
-                "sms",
-                "needs-user",
-                "Companion app opened on the phone.",
-                files=1,
-                todo=[
-                    "Make the companion app your default SMS app when it asks (Android requires this)",
-                    "Tap Import, then switch your normal messaging app back",
-                ],
-            )
-
-        return RestoreStep(
-            "sms",
-            "needs-user",
-            "Messages copied to the phone as sms.json, but Android will not let a PC write them "
-            "into the messaging app.",
-            files=1,
-            todo=[
-                "Install the companion app from this bundle's tools folder, then re-run restore",
-                "The JSON stays readable on its own if you only want a record of the messages",
-            ],
+        return self._stage_for_app(
+            bundle, "sms", "sms.json", sms_to_xml, "messages", "Android will not let a PC write them into the messaging app"
         )
 
     def _restore_calls(self, bundle: Bundle, options: RestoreOptions) -> RestoreStep:
-        calls = bundle.data_dir / "calls.json"
-        if not calls.exists():
-            return RestoreStep("calls", "skipped", "no call log in this bundle")
-        self.adb.shell(f"mkdir -p {STAGING_DIR}", self.serial)
-        remote = f"{STAGING_DIR}/calls.json"
-        self.adb.push(str(calls), remote, self.serial)
-        if self._companion_present():
-            self.adb.shell(
-                f"am start -n {COMPANION_PACKAGE}/.ImportActivity --es file {remote} --es kind calls",
-                self.serial,
-                timeout=30,
-            )
-            return RestoreStep("calls", "needs-user", "Confirm the call-log import in the companion app.")
-        return RestoreStep(
-            "calls",
-            "needs-user",
-            "Call log copied to the phone; the companion app is needed to write it back.",
-            files=1,
+        return self._stage_for_app(
+            bundle, "calls", "calls.json", calls_to_xml, "call log entries", "an app on the phone has to put them back"
         )
 
-    def _companion_present(self) -> bool:
-        res = self.adb.shell(f"pm list packages {COMPANION_PACKAGE}", self.serial, timeout=20)
-        return COMPANION_PACKAGE in res.output
+    def _stage_for_app(
+        self, bundle: Bundle, name: str, source: str, convert, noun: str, why: str
+    ) -> RestoreStep:
+        """Put the records on the phone as a file a free app there can import."""
+        path = bundle.data_dir / source
+        if not path.exists():
+            return RestoreStep(name, "skipped", f"no {noun} in this bundle")
+        entries = json.loads(path.read_text(encoding="utf-8"))
+        if not entries:
+            return RestoreStep(name, "skipped", f"no {noun} in this bundle")
+
+        # The app finds its files by this pattern: kind, dash, date.
+        xml = bundle.data_dir / f"{name}-{time.strftime('%Y%m%d%H%M%S')}.xml"
+        xml.write_text(convert(entries), encoding="utf-8")
+        try:
+            self.adb.shell(f"mkdir -p {STAGING_DIR}", self.serial)
+            res = self.adb.push(str(xml), f"{STAGING_DIR}/{xml.name}", self.serial)
+        finally:
+            xml.unlink()  # made for the phone; the bundle keeps the original
+        if not res.ok:
+            return RestoreStep(name, "failed", res.output.strip()[:200])
+        return RestoreStep(
+            name,
+            "needs-user",
+            f"{len(entries)} {noun} are on the new phone as a file; {why}.",
+            files=1,
+            todo=[
+                "On the new phone, install the free app 'SMS Backup & Restore' (by SyncTech) from the Play Store",
+                f"In it: Restore, then choose the folder Download/ptransfer and pick {xml.name}",
+                "Let it be the messaging app while it works, then switch back to your usual one",
+            ],
+        )
 
 
 def _short_install_error(output: str) -> str:

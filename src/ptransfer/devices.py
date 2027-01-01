@@ -119,7 +119,6 @@ class DeviceManager:
     # --- detection ----------------------------------------------------
     def scan(self, deep: bool = True) -> list[Device]:
         devices: list[Device] = []
-        seen_usb: set[int] = set()
         usb_devices = enumerate_usb(self.runner)
 
         if self.tools.adb:
@@ -138,23 +137,34 @@ class DeviceManager:
 
         # Anything visible only at the USB layer: the interesting case for a
         # bricked phone that adb/fastboot cannot see.
+        reachable = [d for d in devices if d.serial]
+        listed: set[tuple[str, str]] = set()
         for u in interesting(usb_devices):
             mode = u.mode()
             assert mode is not None
+            if u.key in listed:
+                continue  # Windows lists one phone several times, once per function
             if mode.name in ("android-fastboot", "sony-fastboot") and any(
                 d.state is State.BOOTLOADER for d in devices
             ):
                 continue
             if mode.name in ("sony-mtp",) and any(d.state.can_transfer for d in devices):
                 continue
-            if id(u) in seen_usb:
-                continue
+            if not u.names_a_mode:
+                # Only the maker is known. If adb or fastboot already lists a
+                # phone that could be this one, it is this one.
+                if any(d.vendor_key in ("", mode.name.split("-")[0]) for d in reachable):
+                    continue
+            listed.add(u.key)
             devices.append(
                 Device(
                     serial="",
-                    state=State.LOW_LEVEL,
+                    state=State.LOW_LEVEL if u.names_a_mode else State.UNKNOWN,
                     usb=u,
-                    note=mode.actionable,
+                    note=mode.actionable
+                    if u.names_a_mode
+                    else "Windows can see this phone, but it is not answering. Either it has started "
+                    "and USB debugging is off, or it has not finished starting.",
                 )
             )
 

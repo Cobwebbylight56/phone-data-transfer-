@@ -7,10 +7,12 @@ pass is exercised for real rather than mocked away.
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import shlex
 from pathlib import Path
 
+from ptransfer.content import parse_rows
 from ptransfer.proc import Result, Runner
 
 
@@ -23,7 +25,7 @@ class FakePhone(Runner):
         contacts: str = "",
         sms: str = "",
         calls: str = "",
-        vcards: dict[str, str] | None = None,
+        numbers: dict[str, list[str]] | None = None,
         provider_denied: bool = False,
         unpullable: set[str] | None = None,
     ) -> None:
@@ -41,9 +43,14 @@ class FakePhone(Runner):
         self.contacts = contacts
         self.sms = sms
         self.calls = calls
-        self.vcards = vcards or {}
+        self.numbers = numbers or {}
         self.provider_denied = provider_denied
         self.unpullable = unpullable or set()
+        self.unpushable: set[str] = set()
+        self.dirs: set[str] = {"/sdcard"}
+        self.unplugged = False
+        self.listing_cut_short = False
+        self.provider_output: dict[str, str] = {}  # exact output for a uri
         self.calls_made: list[list[str]] = []
 
     # --- Runner API ---------------------------------------------------
@@ -78,46 +85,81 @@ class FakePhone(Runner):
         return self._shell(args, command)
 
     def _do_exec_out(self, args, params) -> Result:
-        if params[:2] == ["content", "read"]:
-            uri = params[-1]
-            key = uri.rsplit("/", 1)[-1]
-            return Result(args, 0, self.vcards.get(key, ""))
         return self._shell(args, " ".join(params))
 
-    def _do_pull(self, args, params) -> Result:
-        params = [p for p in params if p != "-a"]
-        remote, local = params[0], params[1]
-        matches = {p: d for p, d in self.files.items() if p == remote or p.startswith(remote.rstrip("/") + "/")}
-        matches = {p: d for p, d in matches.items() if p not in self.unpullable}
-        if not matches:
-            return Result(args, 1, stderr=f"adb: error: remote object '{remote}' does not exist")
+    def _do_get_state(self, args, params) -> Result:
+        if self.unplugged:
+            return Result(args, 1, stderr="error: device not found")
+        return Result(args, 0, "device")
 
-        lines = []
-        for path, data in sorted(matches.items()):
-            if path == remote:
-                dest = Path(local)
-            else:
-                rel = posixpath.relpath(path, remote)
-                dest = Path(local) / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            lines.append(f"[ 50%] {path}")
-        lines.append(f"{len(matches)} files pulled")
-        return Result(args, 0, "\n".join(lines))
+    def _is_dir(self, path: str) -> bool:
+        path = path.rstrip("/")
+        return path in self.dirs or any(p.startswith(path + "/") for p in self.files)
+
+    def _do_pull(self, args, params) -> Result:
+        """Follows adb's own rules, including the two awkward ones.
+
+        A folder pulled to a destination that exists lands *inside* it, and a
+        folder copy stops at the first file it cannot read.
+        """
+        *remotes, local = [p for p in params if p != "-a"]
+        target = Path(local)
+        if len(remotes) > 1 and not target.is_dir():
+            return Result(args, 1, stderr=f"adb: error: target '{local}' is not a directory")
+
+        lines, errors, count = [], [], 0
+        for remote in remotes:
+            name = posixpath.basename(remote.rstrip("/"))
+            if remote in self.files:
+                if remote in self.unpullable:
+                    errors.append(f"adb: error: failed to copy '{remote}': Permission denied")
+                    continue
+                dest = target / name if target.is_dir() else target
+                if not dest.parent.is_dir():
+                    errors.append(f"adb: error: cannot create '{dest}': No such file or directory")
+                    continue
+                dest.write_bytes(self.files[remote])
+                lines.append(f"[ 50%] {remote}")
+                count += 1
+                continue
+            inside = sorted(p for p in self.files if p.startswith(remote.rstrip("/") + "/"))
+            if not inside:
+                errors.append(f"adb: error: failed to stat remote object '{remote}'")
+                continue
+            base = target / name if target.exists() else target
+            for path in inside:
+                if path in self.unpullable:
+                    errors.append(f"adb: error: failed to copy '{path}': Permission denied")
+                    break
+                dest = base / posixpath.relpath(path, remote)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(self.files[path])
+                lines.append(f"[ 50%] {path}")
+                count += 1
+        lines.append(f"{count} files pulled")
+        return Result(args, 1 if errors else 0, "\n".join(lines), "\n".join(errors))
 
     def _do_push(self, args, params) -> Result:
-        local, remote = params[0], params[1]
-        p = Path(local)
-        if not p.exists():
-            return Result(args, 1, stderr="no such local file")
-        if p.is_file():
-            self.files[remote] = p.read_bytes()
-        else:
-            for f in p.rglob("*"):
+        *locals_, remote = params
+        into = self._is_dir(remote)
+        if (remote.endswith("/") or len(locals_) > 1) and not into:
+            return Result(args, 1, stderr=f"adb: error: target '{remote}' is not a directory")
+        remote = remote.rstrip("/")
+        for local in locals_:
+            p = Path(local)
+            if not p.exists():
+                return Result(args, 1, stderr="no such local file")
+            base = posixpath.join(remote, p.name) if into else remote
+            if p.is_file():
+                self._store(base, p.read_bytes())
+            for f in p.rglob("*") if p.is_dir() else ():
                 if f.is_file():
-                    rel = f.relative_to(p).as_posix()
-                    self.files[posixpath.join(remote, rel)] = f.read_bytes()
+                    self._store(posixpath.join(base, f.relative_to(p).as_posix()), f.read_bytes())
         return Result(args, 0, "[100%] pushed\n1 file pushed")
+
+    def _store(self, path: str, data: bytes) -> None:
+        if path not in self.unpushable:
+            self.files[path] = data
 
     def _do_install(self, args, params) -> Result:
         return Result(args, 0, "Success")
@@ -136,6 +178,12 @@ class FakePhone(Runner):
 
     # --- the shell ----------------------------------------------------
     def _shell(self, args, command: str) -> Result:
+        body, chained, marker = command.partition("; echo ")
+        if chained:
+            res = self._shell(args, body)
+            if not self.listing_cut_short:
+                res.stdout = res.stdout.rstrip("\n") + f"\n{marker}\n"
+            return res
         if command.startswith("getprop") and command.strip() == "getprop":
             return Result(args, 0, "\n".join(f"[{k}]: [{v}]" for k, v in self.props.items()))
         if command.startswith("getprop "):
@@ -145,8 +193,25 @@ class FakePhone(Runner):
             path = shlex.split(command)[2]
             hit = any(p == path or p.startswith(path.rstrip("/") + "/") for p in self.files)
             return Result(args, 0, "yes" if hit or path == "/sdcard" else "no")
+        if command.startswith("[ -d "):
+            return Result(args, 0 if self._is_dir(shlex.split(command)[2]) else 1, "")
+        if command == "ls /storage":
+            cards = {p.split("/")[2] for p in self.files if p.startswith("/storage/")}
+            return Result(args, 0, "\n".join(sorted(cards | {"emulated", "self"})))
+        if "sha256sum" in command:
+            words = shlex.split(command)
+            hits = (
+                [p for p in sorted(self.files) if p.startswith(words[1])] if words[0] == "find" else [words[1]]
+            )
+            return Result(
+                args, 0, "\n".join(f"{hashlib.sha256(self.files[p]).hexdigest()}  {p}" for p in hits if p in self.files)
+            )
         if "-exec stat" in command:
             root = shlex.split(command)[1]
+            # /sdcard is a symlink, and toybox find does not follow one that is
+            # named on its command line without a trailing slash.
+            if root == "/sdcard":
+                return Result(args, 1, "")
             rows = [
                 f"{len(data)}|1700000000|{path}"
                 for path, data in sorted(self.files.items())
@@ -172,6 +237,7 @@ class FakePhone(Runner):
         if command.startswith("dumpsys package"):
             return Result(args, 0, "    versionName=1.2.3")
         if command.startswith("mkdir"):
+            self.dirs.add(shlex.split(command)[2].rstrip("/"))
             return Result(args, 0, "")
         if command.startswith("echo ok"):
             return Result(args, 0, "ok")
@@ -186,11 +252,43 @@ class FakePhone(Runner):
                 0,
                 "Error while accessing provider:sms\njava.lang.SecurityException: Permission Denial",
             )
-        uri = command.split("--uri", 1)[1].strip().strip("'\"")
-        if "contacts" in uri:
-            return Result(args, 0, self.contacts)
+        words = shlex.split(command)
+        uri = words[words.index("--uri") + 1]
+        if uri in self.provider_output:
+            return Result(args, 0, self.provider_output[uri])
+        columns = words[words.index("--projection") + 1].split(":") if "--projection" in words else []
+        if columns:
+            return Result(args, 0, self._project(self._canned(uri), columns))
+        return Result(args, 0, self._canned(uri))
+
+    def _project(self, text: str, columns) -> str:
+        """Re-print the canned rows the way --projection would."""
+
+        def cell(row, column):
+            if column.startswith("hex("):
+                return row.get(column[4:-1], "").encode().hex().upper()
+            return row.get(column) or "NULL"
+
+        rows = parse_rows(text)
+        if not rows:
+            return "No result found.\n"
+        return "".join(
+            f"Row: {i} " + ", ".join(f"{c}={cell(row, c)}" for c in columns) + "\n"
+            for i, row in enumerate(rows)
+        )
+
+    def _canned(self, uri: str) -> str:
+        if uri.endswith("contacts/data") or "contacts/data" in uri:
+            # One row per detail, as Android stores it.
+            rows = []
+            for person in parse_rows(self.contacts):
+                base = f"lookup={person['lookup']}, display_name={person.get('display_name', '')}"
+                rows.append(f"{base}, mimetype=vnd.android.cursor.item/name, data1={person.get('display_name', '')}")
+                for number in self.numbers.get(person["lookup"], []):
+                    rows.append(f"{base}, mimetype=vnd.android.cursor.item/phone_v2, data2=2, data1={number}")
+            return "".join(f"Row: {i} {r}\n" for i, r in enumerate(rows))
         if "sms" in uri:
-            return Result(args, 0, self.sms)
+            return self.sms
         if "call_log" in uri:
-            return Result(args, 0, self.calls)
-        return Result(args, 0, "")
+            return self.calls
+        return ""

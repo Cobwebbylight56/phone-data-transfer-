@@ -4,7 +4,7 @@ Read the first section before you do anything else. It decides what is worth try
 
 ## The one thing that determines everything
 
-Since Android 10, every phone uses **file-based encryption**. The key that decrypts your
+Phones sold with Android 10 or later use **file-based encryption**. The key that decrypts your
 photos and messages is wrapped by your screen lock and unwrapped after Android boots and you
 unlock once. A phone stuck at the logo has never unwrapped it.
 
@@ -17,7 +17,8 @@ This is why the order below is always the same:
 
 Anything that inverts that order — "just factory reset it and we'll recover the files after" —
 destroys the data. A factory reset does not carefully erase your files; it throws away the
-encryption key, which makes every remaining byte permanently meaningless.
+encryption key, which makes everything in the phone's own storage permanently unreadable. Only
+memory cards, cloud copies and earlier backups survive.
 
 **If someone offers to "unbrick" your phone, ask one question first: does userdata get
 erased?** If the answer is yes, or vague, that service cannot get your data back. It can only
@@ -66,7 +67,7 @@ That third layer is what turns "nothing is detected" into a real answer. Modes i
 | USB ID | Mode | What it means |
 |---|---|---|
 | `0fce:adde` | Sony flash mode (green LED) | very recoverable |
-| `0fce:0dde` | Sony S1Boot fastboot (blue LED) | very recoverable |
+| `0fce:0dde` | Sony fastboot (blue light or blue star) | very recoverable |
 | `05c6:9008` | Qualcomm EDL | alive, but needs signed vendor loaders |
 | `0e8d:0003` / `0e8d:2000` | MediaTek BROM / preloader | alive at chip level |
 | `04e8:685d` | Samsung download mode | very recoverable |
@@ -77,24 +78,29 @@ On Windows it also reads the driver error code, so "device not recognised" becom
 
 ## Step 2: the data-safe repairs, in order
 
-**Force restart.** Power + Volume Up (Sony, Nokia) or Power + Volume Down, held 10–20 seconds.
-Clears a hung kernel. Fixes a real share of "bricked" phones outright, costs nothing.
+**Force restart.** Power + Volume Up (Sony, Nokia) or Power + Volume Down, held 15 to 30
+seconds. Clears a hung phone and costs nothing.
 
-**Wipe cache partition.** From recovery. Does not touch your files. Fixes boot loops caused
-by a failed update — the single most common cause.
+**Let it retry.** If this began right after an update, leave the phone on its charger while it
+restarts several times. It can go back to its older system by itself.
 
-**Sideload a full OTA.** From recovery, "Apply update from ADB":
+**Recovery: "Try again" or "Reboot system now".** Never choose factory reset.
+
+**Sideload a full update.** From recovery, "Apply update from ADB":
 
 ```
 ptransfer rescue --sideload ota.zip
 ```
 
-A full OTA rebuilds the system partitions and leaves userdata alone. It is the best repair
-there is. The catch is getting a signed zip — Google publishes them for Pixels, most other
-vendors do not.
+A full update rebuilds the system and leaves your files alone. It must be the maker's own file
+for the exact model, the same version or newer. Google publishes them for Pixels; most makers
+do not.
 
-**Reflash system partitions only.** Every vendor tool has a mode that reinstalls the system
-without erasing userdata. Find that mode. Use that mode.
+**Wipe cache partition.** Only if the menu has exactly that line. Most newer phones do not. Do
+not choose "Wipe data" instead: that erases everything.
+
+**Reinstall the maker's software, keeping userdata.** Some makers' tools offer this. Use it only
+if it clearly says your data stays.
 
 ## Step 3: try to read the storage anyway
 
@@ -102,7 +108,8 @@ without erasing userdata. Find that mode. Use that mode.
 ptransfer rescue --extract D:\Rescued
 ```
 
-With the phone in recovery, this mounts `/data` and tries to copy `/data/media/0`.
+With the phone in recovery, this tries to copy `/data/media/0`. On a locked phone with its
+original software, recovery gives a PC no access at all, and the app will say so.
 
 Expect it to fail on a modern phone, and expect it to tell you *why*. If the file names come
 back as long random strings, that is FBE and the answer is unambiguous: no PC tool can read
@@ -125,150 +132,63 @@ A phone that booted once may not boot twice.
 
 # Nokia (HMD Global)
 
-## Start here: `ptransfer nokia`
+**Work in this order**
 
-The guided rescue runs every data-safe repair in order and tells you what it found. Run it
-with the phone in **recovery** for the crash log, and again in **fastboot** for the slot
-check — the two modes expose different things and the report says which is missing.
+1. Charge for 30 minutes, then force restart: **Power + Volume Up**, 15 to 30 seconds.
+2. Connect it in fastboot and run `ptransfer nokia`, or press *Guided rescue*. It reads the
+   battery and both system slots. Read-only.
+3. In recovery, choose *View recovery logs* and photograph the last lines. A PC cannot fetch
+   them from a locked Nokia. *Explain the phone's log* on the Rescue tab says what they mean.
+4. Only if the trouble began right after an update: `ptransfer nokia --fix-bootloop`. Most
+   locked phones answer "Slot Change is not allowed in Lock State". That is final and does no
+   harm.
+5. Sideload a genuine full update for the exact model (TA number), the same version or newer.
+   HMD does not publish them. Only trust links that start with `android.googleapis.com`.
+6. HMD care centre. Ask **in writing** for a repair that does not erase the phone.
 
-### The crash log — read this first
-
-Stock Android recovery writes the reason a boot or update failed to `last_log`
-(`/cache/recovery/last_log`, or `/data/cache/recovery/last_log` on A/B devices). It is
-readable over adb from recovery, and it usually names the fault outright.
-
-```
-ptransfer nokia --logs
-```
-
-What the app recognises, and what each one means:
-
-| In the log | What it means | What to do |
-|---|---|---|
-| `failed to mount /data` | The partition holding all your files won't mount | **Never accept an offer to format data.** A filesystem check can often mount it intact |
-| `dm-verity verification failed` | Verified boot rejected the system partition | Switch A/B slot — userdata is untouched by this fault |
-| `signature verification failed`, `footer is wrong` | The update package is corrupt or unsigned | Re-download; never force an unsigned zip onto a locked phone |
-| `Package is for product …` | Firmware built for a different Nokia | Match the exact TA number — wrong-model firmware turns a soft-brick into a hard one |
-| `no bootable slot`, `slot … is unbootable` | The bootloader gave up on the current slot | Switch slots — exactly the case it exists for |
-| `failed to setup keystore` | The phone can't unlock its own encryption | Hardest case; only a userdata-preserving reflash may help |
-
-### Let the app run the experiment: `ptransfer nokia --fix-bootloop`
-
-Undo the update, restart, and see if it boots. If not, roll the change back and try finishing
-the update instead. Each attempt reports whether the phone actually came back — it waits for
-`sys.boot_completed` rather than assuming.
-
-```
-ptransfer nokia --fix-bootloop                    # revert first, then the update
-ptransfer nokia --fix-bootloop --strategy revert  # only undo
-ptransfer nokia --undo-slot                       # put the slot back, any time later
-```
-
-Nothing here erases anything. The slot the phone started on is written to disk before the
-switch, so it can be undone in a later session even if the phone stays dark for hours.
-
-### The slot switch — the highest-value repair
-
-Nearly every Nokia since the Android One line is an A/B device: two complete, independent
-system slots. When an update fails halfway, the *new* slot is broken and the *old* one still
-holds a perfectly good system.
-
-```
-ptransfer nokia            # check: which slot is active, which is marked unbootable
-ptransfer nokia --switch-slot
-ptransfer reboot
-```
-
-`fastboot set_active` changes one flag. No partition is written. Userdata is not touched. If
-it boots, **back up before doing anything else**, then let the update reinstall properly.
-
-If the bootloader refuses because it is locked ("Slot Change is not allowed in Lock State"),
-that is not the end: after several consecutive failed boots the bootloader falls back to the
-other slot on its own. Leave the phone attempting to boot a few more times.
-
-### The signed OTA that is already on your phone
-
-HMD does not publish OTA zips, which normally makes recovery's "Apply update from ADB"
-useless. But if an update finished downloading before the phone broke, that package is still
-on the device and **still signed by HMD**:
-
-```
-ptransfer nokia --apply-ota
-```
-
-It searches `/data/ota_package`, `/cache`, `/data/cache` and `/sdcard`, rejects truncated
-downloads, copies the package off, and tells you the sideload command to finish with. This is
-the one legitimate route to a signed Nokia OTA.
-
-### Chipsets
-
-Nokia splits three ways, which decides what the deepest rescue mode looks like:
-
-| Chipset | `ro.board.platform` | Low-level mode | Typical models |
-|---|---|---|---|
-| Qualcomm | `sdm*`, `msm*`, `sm*` | EDL 9008 (`05c6:9008`) | 6.x, 7.x, 8.x, 9, X10/X20, 5.3 |
-| MediaTek | `mt*` | preloader / BROM (`0e8d:*`) | 1.x, 3.x, G10, G20 |
-| Unisoc | `ums*`, `sp9*` | SPRD download (`1782:4d00`) | G11, G21, C21 |
-
-The app detects this from the phone when it can, and from the USB vendor ID when the phone is
-too broken to answer.
+If the phone offers a factory reset at any point, say no.
 
 **Button combinations**
 
-- Recovery: power off; hold **Volume Up**, then press and hold Power; release Power at the
-  logo, keep Volume Up held. At the "No command" droid, hold Power and tap Volume Up once.
-- Fastboot: power off; hold **Volume Down** while connecting USB.
-- Force restart: **Power + Volume Up**, ~10 seconds.
-- MediaTek BROM (MTK models): phone off and unplugged, hold **both** volume keys, connect USB.
+- Fastboot: power off, connect USB, then hold **Volume Down + Power**. Nokia 8: Volume Down only.
+- Recovery: choose *Recovery mode* in the fastboot menu. Older models: power off, connect USB,
+  hold **Volume Up + Power**, let go of Power at the logo. Nokia 8: Volume Up only.
+- "No command": hold Power and tap Volume Up once.
 
-**The awkward truth**
+Nokia 1 Plus, 2, 2.1 and the original 3, 5 and 6 hold only one copy of the system, so step 4
+does not apply to them.
 
-HMD's flashing tools (OST LA, NOST) are distributed to authorised service points only. The
-copies circulating on forums are unlicensed and routinely repackaged with malware. This app
-does not link to them or drive them, and neither should you.
+**What not to do**
 
-**So if the three repairs above don't work:** it is a Nokia care point. Ask them explicitly
-for a software reflash that **preserves userdata** — the default service procedure often
-wipes, and nobody will ask you first.
-
-Do not unlock the bootloader to "get in". On a locked Nokia that forces a wipe, and HMD
-stopped issuing unlock codes for most models anyway.
+- Do not unlock the bootloader. It wipes the phone.
+- Do not use HMD flashing tools from forums. They are unlicensed and often carry malware.
 
 ---
 
 # Sony Xperia
 
-Sony is the best case of any brand, for three reasons: LED-signalled PC modes that work with
-Android dead, published signed firmware, and — the important one — **an FTF can be flashed
-with the userdata image removed**, repairing the system while leaving your files in place.
-
 **Button combinations**
 
-- Flash mode: power off; hold **Volume Down**, connect USB. **Green LED**, black screen.
-- Fastboot: power off; hold **Volume Up**, connect USB. **Blue LED**.
-- Force restart: **Power + Volume Up** until three vibrations. Older models have a recessed
-  yellow button under the SIM flap.
+- Flash mode: power off, hold **Volume Down**, connect USB. Older models show a green light.
+- Fastboot: power off, hold **Volume Up**, connect USB. Blue light, or a blue star on screen.
+- Force restart: **Power + Volume Up** until three vibrations.
 
-**A correction to the folklore**
+**The repair that keeps your data**
 
-Xperia Companion's **Software repair erases personal data** — Sony's own flow says so. Its
-**Software update** path, which works while the phone is still detected, does not. Try update
-first. People lose data by clicking through to "repair" because a forum post called them the
-same thing.
+1. Released before May 2022: try Xperia Companion's **Software update**. If it only offers
+   *Software repair*, close it: that erases everything.
+2. Otherwise download the same or a newer version for your exact model and region with
+   **XperiFirm**, from its XDA thread.
+3. Leave the folder complete, including `update.xml`.
+4. With the phone in flash mode, double-click **Newflasher** and answer `y` to "Do you want to
+   keep userdata?". If it does not ask, stop.
+5. Start the phone and back up immediately.
 
-**The data-preserving repair**
+Older guides say to delete the userdata file from the folder. Do not: that has reportedly
+damaged the data partition on an Xperia 1 III. Newflasher is unofficial, and its author calls
+it experimental.
 
-1. **XperiFirm** — download the exact firmware for your model and market. Downloads come from
-   Sony's own servers; nothing is written to the phone at this stage.
-2. Unpack it, and **delete the userdata image from the folder**. This is the whole trick.
-3. **Newflasher** — flash the rest, with the phone in flash mode (green LED).
-4. Boot, then back up immediately.
-
-Match the model number (e.g. `XQ-CT54`) and the market/customisation string XperiFirm shows.
-The wrong market's firmware can leave the modem non-functional.
-
-Do not unlock the bootloader on an Xperia you want data from: it wipes userdata and permanently
-destroys the DRM keys behind the camera tuning. That damage is not reversible by relocking.
+Do not unlock the bootloader: it wipes the phone and destroys the camera's DRM keys for good.
 
 ---
 
@@ -279,8 +199,9 @@ Huawei/Honor, ASUS, HTC, LG, TCL/Alcatel, ZTE and Fairphone.
 
 Two that are worth knowing regardless of what you own:
 
-- **Samsung**: flashing with Odin, use the **HOME_CSC** file, not the plain CSC. HOME_CSC keeps
-  userdata; CSC wipes it. One letter, all your photos.
+- **Samsung**: Smart Switch's emergency recovery is tied to a factory reset. Repairers who use
+  Odin have HOME_CSC, which is meant to keep your data, but nobody guarantees it. From One UI 7
+  a locked phone blocks USB after a restart, so do not restart one with a dead screen.
 - **Google Pixel**: the only line where signed full OTA images are simply published. Recovery
   sideload of a full OTA is the cleanest data-preserving repair on any Android phone.
 
@@ -294,5 +215,4 @@ Two that are worth knowing regardless of what you own:
   common way people permanently lose the data they were trying to rescue.
 - **Bypass a lock screen or factory reset protection** — that is not a data transfer feature.
 
-Stock signed firmware flashes fine on a locked bootloader. You do not need to unlock anything
-to repair a phone.
+You do not need to unlock anything to repair a phone with the maker's own software.

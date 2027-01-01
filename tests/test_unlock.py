@@ -108,9 +108,9 @@ def test_wait_narrates_each_change_and_settles():
     assert "ready for your PIN" in joined
 
 
-def test_wait_stops_on_unauthorized_rather_than_spinning():
+def test_wait_keeps_watching_an_unauthorized_phone_then_says_so():
     phone = ScriptedPhone(["unauthorized"])
-    result = UnlockFlow(manager(phone), "R58M").wait_until_ready(timeout=5)
+    result = UnlockFlow(manager(phone), "R58M").wait_until_ready(timeout=0.2)
     assert result is Readiness.UNAUTHORIZED
 
 
@@ -151,7 +151,7 @@ def test_locked_phone_with_a_pin_is_unlocked_and_cleared_for_mirroring():
 
 def test_unauthorized_stops_the_chain_with_advice():
     phone = ScriptedPhone(["unauthorized"])
-    result = UnlockFlow(manager(phone), "R58M").wait_unlock_and_prepare("1902", timeout=5)
+    result = UnlockFlow(manager(phone), "R58M").wait_unlock_and_prepare("1902", timeout=0.2)
 
     assert not result.unlocked
     assert not result.can_mirror

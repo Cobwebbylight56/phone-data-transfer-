@@ -66,30 +66,33 @@ class Tools:
         return bool(self.adb) and bool(self.fastboot)
 
 
-def bundle_dir() -> Path | None:
-    """Where PyInstaller unpacked bundled data.
+def bundle_dirs() -> list[Path]:
+    """Every place a packaged build may keep the tools it ships.
 
-    PyInstaller 6 puts --add-data under ``_internal/`` rather than beside the
-    executable, so searching only next to the .exe misses everything we ship.
+    PyInstaller 6 puts --add-data under ``_internal/`` beside the .exe. The
+    one-file command line program sits in that same folder but unpacks itself to
+    a temporary ``_MEIPASS`` of its own, which holds none of the tools - so both
+    places have to be searched.
     """
+    dirs = []
     meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:  # pragma: no cover - only set in a frozen build
-        return Path(meipass)
+    if meipass:
+        dirs.append(Path(meipass))
     internal = app_dir() / "_internal"
-    return internal if internal.is_dir() else None
+    if internal.is_dir() and internal not in dirs:
+        dirs.append(internal)
+    return dirs
 
 
 def _candidate_dirs() -> list[Path]:
-    dirs = [
+    dirs: list[Path] = []
+    for bundled in bundle_dirs():
+        dirs += [bundled / "platform-tools", bundled]
+    return dirs + [
         app_dir() / "platform-tools",
         app_dir(),
         user_data_dir() / "platform-tools",
     ]
-    bundled = bundle_dir()
-    if bundled is not None:
-        dirs.insert(0, bundled / "platform-tools")
-        dirs.insert(1, bundled)
-    return dirs
 
 
 def find_tool(name: str, env_var: str) -> tuple[str | None, str]:
@@ -120,17 +123,15 @@ SCRCPY_RELEASES_API = "https://api.github.com/repos/Genymobile/scrcpy/releases/l
 def find_scrcpy() -> str | None:
     """Locate scrcpy: bundled, downloaded, or on PATH.
 
-    Worth having because scrcpy mirrors the display itself rather than asking
-    for a screenshot, so it shows the lock screen - which ``screencap`` returns
-    as a black rectangle.
+    Worth having because scrcpy streams the display at full speed, where
+    repeated screenshots manage a few frames a second.
     """
     override = os.environ.get("PTRANSFER_SCRCPY")
     if override and Path(override).exists():
         return override
 
-    bundled = bundle_dir()
-    extra = [bundled / "scrcpy"] if bundled is not None else []
-    for base in (*extra, *_candidate_dirs(), user_data_dir() / "scrcpy"):
+    bundled = [d / "scrcpy" for d in bundle_dirs()]
+    for base in (*bundled, *_candidate_dirs(), user_data_dir() / "scrcpy"):
         direct = base / exe("scrcpy")
         if direct.exists():
             return str(direct)

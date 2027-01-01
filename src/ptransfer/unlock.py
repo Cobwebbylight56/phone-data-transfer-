@@ -55,8 +55,9 @@ class Readiness(str, Enum):
     @property
     def settled(self) -> bool:
         """True once the user (or the flow) can actually act."""
+        # Not UNAUTHORIZED: someone working a dead screen by ear needs minutes to
+        # find "Allow", and the mirror should open by itself when they do.
         return self in (
-            Readiness.UNAUTHORIZED,
             Readiness.NO_SCREEN,
             Readiness.LOCKED,
             Readiness.UNKNOWN_LOCK,

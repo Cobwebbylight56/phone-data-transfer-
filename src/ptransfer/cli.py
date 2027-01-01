@@ -12,24 +12,39 @@ import logging
 import sys
 from pathlib import Path
 
-from . import __version__
-from .authorize import Authorizer
-from .backup import SECTIONS, BackupEngine, BackupOptions
-from .devices import Device, DeviceManager, State
-from .logging_setup import setup_logging
-from .manifest import Bundle, safe_bundle_name
-from .menu import as_text as menu_as_text
-from .mirror import ScrcpySession, choose_backend, explain_failure
-from .nokia import OTA_SEARCH_DIRS, NokiaRescue, is_nokia
-from .oem import ALL_PROFILES, profile_for
-from .platform_tools import discover, download_platform_tools, download_scrcpy, user_data_dir
-from .proc import Cancel, ToolError
-from .progress import Event, Reporter, human_bytes
-from .recovery import RescueEngine, diagnose
-from .restore import RestoreEngine, RestoreOptions
-from .screen import PhoneScreen, ScreenUnavailable, scrcpy_path
-from .transfer import TransferEngine, TransferOptions, pick_pair
-from .unlock import NARRATION, Readiness, UnlockFlow
+# Absolute imports, unlike the rest of the package: PyInstaller runs this file
+# as a bare script, where a relative import has no package to be relative to.
+from ptransfer import __version__
+from ptransfer.authorize import Authorizer
+from ptransfer.backup import SECTIONS, BackupEngine, BackupOptions
+from ptransfer.devices import Device, DeviceManager, State
+from ptransfer.logging_setup import setup_logging
+from ptransfer.manifest import Bundle, bundle_path_for
+from ptransfer.menu import as_text as menu_as_text
+from ptransfer.mirror import (
+    OTG_FAILED,
+    ScrcpySession,
+    choose_backend,
+    explain_failure,
+    start_otg,
+)
+from ptransfer.nokia import (
+    FASTBOOT_KEYS,
+    OTA_SEARCH_DIRS,
+    READ_LOG_ON_PHONE,
+    RECOVERY_KEYS,
+    NokiaRescue,
+    is_nokia,
+)
+from ptransfer.oem import ALL_PROFILES, profile_for
+from ptransfer.platform_tools import discover, download_platform_tools, download_scrcpy, user_data_dir
+from ptransfer.proc import Cancel, ToolError
+from ptransfer.progress import Event, Reporter, human_bytes
+from ptransfer.recovery import RescueEngine, diagnose
+from ptransfer.restore import RestoreEngine, RestoreOptions
+from ptransfer.screen import PhoneScreen, ScreenUnavailable, scrcpy_path
+from ptransfer.transfer import TransferEngine, TransferOptions, pick_pair
+from ptransfer.unlock import NARRATION, Readiness, UnlockFlow
 
 log = logging.getLogger(__name__)
 
@@ -155,12 +170,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="wake, dismiss the lock screen and enter a passcode (prompted, not echoed)")
     sc.add_argument("--mirror", action="store_true",
                     help="open the live mirror (scrcpy), installing it first if needed")
+    sc.add_argument("--otg", action="store_true",
+                    help="use this PC's keyboard and mouse on the phone without USB debugging (no picture)")
     sc.add_argument("--wait-unlock-mirror", action="store_true",
                     help="wait for the phone to boot, unlock it with a prompted PIN, then open the mirror")
 
-    n = sub.add_parser("nokia", help="Nokia-specific rescue: slot switching, log analysis, on-device OTA")
+    n = sub.add_parser("nokia", help="Nokia-specific rescue: check the phone, undo or finish an update")
     n.add_argument("--switch-slot", nargs="?", const="", metavar="A|B",
-                   help="boot from the other system slot (data-safe, writes nothing)")
+                   help="boot from the other system slot (erases nothing; most locked phones refuse)")
     n.add_argument("--logs", action="store_true", help="dump the full recovery log")
     n.add_argument("--apply-ota", action="store_true", help="use an update package already on the phone")
     n.add_argument("--fix-bootloop", action="store_true",
@@ -172,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--undo-slot", action="store_true", help="put the active slot back after a switch")
     n.add_argument("--no-rollback", action="store_true",
                    help="leave the new slot active even if it did not boot")
-    n.add_argument("--workdir", default=".", help="where to save pulled packages")
+    n.add_argument("--workdir", default="nokia-updates", help="where to save pulled packages")
     n.add_argument("--report", metavar="FILE", help="write the full report to a file")
 
     g = sub.add_parser("guide", help="print the rescue guide for a brand")
@@ -296,8 +313,12 @@ def cmd_backup(args, manager: DeviceManager) -> int:
         _line("Run 'ptransfer rescue' first.")
         return 1
 
-    name = args.name or safe_bundle_name(device.label)
-    dest = Path(args.out) / (name if name.endswith(".ptbundle") else name + ".ptbundle")
+    if args.name:
+        dest = Path(args.out) / (args.name.removesuffix(".ptbundle") + ".ptbundle")
+    else:
+        dest = bundle_path_for(args.out, device.label, device.serial, fresh=args.fresh)
+        if dest.exists():
+            _line("Carrying on with the backup that was interrupted earlier.")
     _line(f"Backing up {device.label} -> {dest}")
 
     options = BackupOptions(
@@ -347,7 +368,7 @@ def cmd_restore(args, manager: DeviceManager) -> int:
         _line("Finish these on the phone itself:")
         for step in pending:
             _line(f"  {step.name}: {step.message}")
-    return 0
+    return 0 if report.ok else 1
 
 
 def cmd_verify(args) -> int:
@@ -407,7 +428,9 @@ def cmd_rescue(args, manager: DeviceManager) -> int:
             _line("\nNothing connected.")
             return 1
         _line("")
-        _line(engine.sideload(result.device, args.sideload))
+        worked, message = engine.sideload(result.device, args.sideload)
+        _line(message)
+        return 0 if worked else 1
     return 0
 
 
@@ -415,11 +438,25 @@ def cmd_transfer(args, manager: DeviceManager) -> int:
     devices = manager.scan()
     ready = [d for d in devices if d.state.can_transfer]
 
+    for serial in (args.source, args.target):
+        if serial and _find(devices, serial) is None:
+            # Never guess here: the wrong guess writes one phone onto another.
+            _line(f"No phone with serial {serial}. Connected: " + ", ".join(d.serial or "?" for d in devices))
+            return 1
+
     source = _find(devices, args.source) if args.source else None
     target = _find(devices, args.target) if args.target else None
 
     if source is None or target is None:
-        guess_source, guess_target = pick_pair(devices)
+        named = source or target
+        if named is None:
+            guess_source, guess_target = pick_pair(devices)
+        else:
+            others = [d for d in ready if d.serial != named.serial]
+            if len(others) > 1:
+                _line("More than one other phone is connected. Name both, with --from and --to.")
+                return 1
+            guess_source = guess_target = others[0] if others else None
         source = source or guess_source
         target = target or guess_target
 
@@ -540,9 +577,28 @@ def _wait_unlock_mirror(args, manager: DeviceManager) -> int:
     return 0
 
 
+def _otg(args, manager: DeviceManager) -> int:
+    path = scrcpy_path()
+    if not path:
+        _line("This needs scrcpy. Run 'ptransfer screen --mirror' once to install it.")
+        return 2
+    _line("Your keyboard and mouse now go to the phone. There is no picture here.")
+    _line("Press the left Alt key to get your mouse back, and close scrcpy's window to stop.")
+    process = start_otg(path, manager.adb, args.serial)
+    output = process.communicate()[0]
+    if process.returncode:
+        _line(output.strip()[-400:])
+        _line("")
+        _line(OTG_FAILED)
+        return 1
+    return 0
+
+
 def cmd_screen(args, manager: DeviceManager) -> int:
     if args.wait_unlock_mirror:
         return _wait_unlock_mirror(args, manager)
+    if args.otg:
+        return _otg(args, manager)
 
     device = _select(manager, args.serial)
     if device is None:
@@ -634,13 +690,19 @@ def cmd_nokia(args, manager: DeviceManager) -> int:
         _line("No phone detected.")
         _line("")
         _line("For a Nokia that will not boot, get it into one of these first:")
-        _line("  recovery  - power off, hold Volume Up, then press and hold Power")
-        _line("  fastboot  - power off, hold Volume Down, then connect the USB cable")
+        _line(f"  fastboot  - {FASTBOOT_KEYS}")
+        _line(f"  recovery  - {RECOVERY_KEYS}")
         _line("")
-        _line("Then run this again. Recovery gives the log; fastboot gives the slot switch.")
+        _line("Then run this again.")
         return 1
 
-    device = _select_nokia(devices)
+    if args.serial:
+        device = _find(devices, args.serial)
+        if device is None:
+            _line(f"No phone with serial {args.serial}.")
+            return 1
+    else:
+        device = _select_nokia(devices)
     if device is None:
         return 1
 
@@ -661,6 +723,7 @@ def cmd_nokia(args, manager: DeviceManager) -> int:
             zip_path=args.ota,
             workdir=Path(args.workdir),
             timeout=args.timeout,
+            roll_back=not args.no_rollback,
         )
         _line("")
         _line(session.as_text())
@@ -680,7 +743,7 @@ def cmd_nokia(args, manager: DeviceManager) -> int:
     if args.logs:
         text = rescue.read_recovery_log(device)
         if not text:
-            _line("No recovery log reachable. Put the phone in recovery mode and try again.")
+            _line(READ_LOG_ON_PHONE)
             return 1
         _line(text)
         findings = rescue.analyse_log(text)
@@ -695,7 +758,8 @@ def cmd_nokia(args, manager: DeviceManager) -> int:
     if args.apply_ota:
         packages = rescue.find_ota_packages(device)
         if not packages:
-            _line("No update package found on the phone.")
+            _line("No update package within reach of this PC. A locked phone does not share the ones")
+            _line("it downloaded itself.")
             _line("Checked: " + ", ".join(OTA_SEARCH_DIRS))
             return 1
         _line("Update packages on the phone:")

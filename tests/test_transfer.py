@@ -11,7 +11,7 @@ from ptransfer.proc import Result
 from ptransfer.transfer import TransferEngine, TransferOptions, pick_pair
 
 CONTACTS = "Row: 0 _id=1, lookup=k1, display_name=Ada Lovelace\n"
-VCARDS = {"k1": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n"}
+NUMBERS = {"k1": ["+441"]}
 
 
 def old_phone() -> FakePhone:
@@ -26,7 +26,7 @@ def old_phone() -> FakePhone:
         contacts=CONTACTS,
         sms="Row: 0 _id=1, address=+441, date=1700000000000, type=1, body=hello\n",
         calls="Row: 0 _id=1, number=+441, date=1700000000000, duration=7, type=2\n",
-        vcards=VCARDS,
+        numbers=NUMBERS,
     )
 
 
@@ -153,6 +153,27 @@ def test_the_staging_copy_can_be_removed(tmp_path, monkeypatch):
 
     assert report.bundle_path == ""
     assert not list(Path(tmp_path).glob("*.ptbundle"))
+
+
+def test_a_stopped_transfer_never_deletes_the_copy(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ptransfer.proc import Cancelled
+
+    source, target = old_phone(), FakePhone()
+    engine = TransferEngine(manager(TwoPhones(source, target)), device("OLD"), device("NEW"))
+    monkeypatch.setattr(engine, "estimate_bytes", lambda: 0)
+
+    def stop(*a, **k):
+        raise Cancelled()
+
+    monkeypatch.setattr("ptransfer.transfer.RestoreEngine.run", stop)
+    try:
+        report = engine.run(tmp_path, TransferOptions(verify=False, keep_bundle=False))
+        assert not report.ok
+    except Cancelled:
+        pass
+    assert list(Path(tmp_path).rglob("IMG_1.jpg"))
 
 
 def test_a_source_that_gives_nothing_stops_before_writing(tmp_path, monkeypatch):

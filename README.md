@@ -4,8 +4,7 @@ A Windows app that copies everything off an Android phone, puts it on the new on
 helps you rescue a phone that will not boot.
 
 Works with any Android brand. Nokia (HMD) and Sony Xperia get dedicated rescue guides,
-because those are the two you asked for and they are the two where brand-specific knowledge
-makes the biggest difference.
+because those are the two where brand-specific knowledge makes the biggest difference.
 
 ---
 
@@ -13,10 +12,10 @@ makes the biggest difference.
 
 | | Copied | How it comes back |
 |---|---|---|
-| Photos, videos, music, documents, downloads | ✅ everything in internal storage | copied straight back |
+| Photos, videos, music, documents, downloads | ✅ internal storage and memory card, every file checked against the phone | copied straight back |
 | Contacts | ✅ as a standard `.vcf` | one tap to import on the new phone |
-| Text messages | ✅ as JSON | needs the companion app (see below) |
-| Call log | ✅ as JSON | needs the companion app |
+| Text messages | ✅ texts, also as a spreadsheet; not picture messages | finish with the free *SMS Backup & Restore* app |
+| Call log | ✅ also as a spreadsheet | finish with the same app |
 | Installed apps | ✅ the APKs, including split APKs | installed automatically |
 | App *private* data (game saves, chat history inside apps) | ❌ | see below |
 | Settings | ✅ as a readable snapshot | reference only |
@@ -36,10 +35,9 @@ This app tells you that up front rather than quietly skipping it.
 
 This is the part worth reading before you touch anything.
 
-**Since Android 10, your files are encrypted with a key that is unwrapped by your screen
-lock, after Android boots.** A phone stuck at the logo has never unwrapped it. So a PC
-plugged into a dead phone is looking at ciphertext. No tool can read your photos off it in
-that state.
+**Phones sold with Android 10 or later encrypt your files, and the key only becomes available
+after Android starts and you unlock it.** A phone stuck at the logo has never done that, so a
+PC sees only scrambled data. No tool can read your photos off it in that state.
 
 Which means the route to your data is always the same:
 
@@ -60,102 +58,39 @@ The Rescue tab is built around exactly that order. It:
 It will never unlock your bootloader. On a locked phone that forces a factory reset, which
 is the single most common way people permanently lose the data they were trying to rescue.
 
-### Nokia (HMD) — the guided rescue
+### Nokia (HMD)
 
 ```powershell
-ptransfer nokia
+ptransfer nokia                       # read-only check: battery, the two system slots, advice
+ptransfer nokia --fix-bootloop        # undo or finish a failed update, then see if it starts
+ptransfer nokia --undo-slot           # put the slot back
+ptransfer rescue --sideload ota.zip   # install a genuine full update, keeping your files
 ```
 
-This does real work rather than giving advice. Everything it does is read-only or
-non-destructive:
+What to expect from a normal, locked Nokia:
 
-**1. Reads the phone's own crash log.** Stock recovery writes *why* the boot or update failed
-to `last_log`, and it is readable over adb whenever the phone reaches recovery. It usually
-names the problem outright — "failed to mount /data", "dm-verity verification failed",
-"package is for product TA-1234 but expected TA-1243" — and the app translates each into what
-it means and what to do. Almost nobody looks at this file; it is the most informative thing on
-a phone that will not start.
+- **The crash log stays on the phone.** Recovery does not let a PC read it. Open recovery,
+  choose *View recovery logs*, photograph the last lines, and use **Explain the phone's log**
+  on the Rescue tab.
+- **Switching to the older system is usually refused** ("Slot Change is not allowed in Lock
+  State"). It is worth one try if the trouble began right after an update. The app does not
+  try it when the current system has started properly before.
+- **A genuine full update is the best repair that keeps your files.** It must be for your exact
+  model (TA number), the same version or newer. HMD does not publish them.
+- **If the phone ever offers a factory reset, say no.** That destroys your files.
 
-**2. Undoes the update, or finishes it — and checks whether that fixed the boot loop.**
-
-```powershell
-ptransfer nokia --fix-bootloop
-```
-
-This runs the experiment rather than describing it:
-
-1. **Undo the update.** Nearly every Nokia since the Android One line carries two complete
-   system slots. A failed update leaves the new slot unbootable while the previous, working
-   system sits untouched in the other — so switching back *is* undoing the update. Nothing is
-   written and userdata is not touched.
-2. **Restart and watch.** It waits for the phone to come back and checks `sys.boot_completed`,
-   so you get a real answer. A phone that appears and vanishes repeatedly is reported as still
-   looping rather than as an ambiguous timeout.
-3. **Roll back if it didn't help.** The original slot is restored automatically once the phone
-   returns to fastboot, and recorded to disk either way so `ptransfer nokia --undo-slot` works
-   later, even in a new session.
-4. **Then try the other direction** — finish the interrupted update: put the phone into
-   sideload, apply the package in full, reboot and check again.
-
-Reverting goes first deliberately: it writes nothing, takes two minutes and is trivially
-undone, whereas applying an update rewrites system partitions.
-
-```powershell
-ptransfer nokia --fix-bootloop --strategy revert            # only undo
-ptransfer nokia --fix-bootloop --strategy update --ota u.zip
-ptransfer nokia --switch-slot        # just the switch, no reboot-and-check
-ptransfer nokia --undo-slot          # put the slot back
-```
-
-If the locked bootloader refuses the switch, that is still not a dead end: it falls back to
-the other slot by itself after several failed boot attempts, so let the phone keep trying.
-
-One thing it is careful about: an option **skipped** because the phone was in the wrong mode is
-reported as untried, not as ruled out — otherwise you'd be pushed toward a factory reset with a
-repair still on the table.
-
-**3. Finds an update package the phone already downloaded.** If an OTA finished downloading
-before the phone broke, the signed zip is still in `/data/ota_package` or `/cache`. HMD signed
-it, so recovery accepts it — and it is the one legitimate route to a signed Nokia OTA, since
-HMD does not publish them:
-
-```powershell
-ptransfer nokia --apply-ota
-```
-
-**4. Identifies the chipset** (MediaTek / Qualcomm / Unisoc) from `ro.board.platform`, or from
-the USB vendor ID when the phone is too broken to read properties — so you know which
-low-level mode to expect.
-
-Other commands:
-
-```powershell
-ptransfer nokia --logs                  # the full crash log, plus what it means
-ptransfer nokia --report nokia.txt      # everything, written to a file
-```
-
-In the window, the Nokia panel appears on the Rescue tab automatically when a Nokia is
-detected.
-
-**What it still won't do:** HMD's flashing tools (OST LA / NOST) go to authorised service
-points only, and forum copies are unlicensed and routinely repackaged with malware — so the
-app neither links to nor drives them. If the steps above don't get it booting, it is a Nokia
-care point; ask them explicitly for a reflash that **preserves userdata**, because the default
-service procedure often wipes.
-
-Run `ptransfer guide nokia` for the full write-up.
+After that it is an HMD care centre. Ask in writing for a repair that does not erase the phone.
+HMD's own flashing tools are not public, and copies on forums often carry malware, so the app
+does not link to them. Full write-up: `ptransfer guide nokia`.
 
 ### Sony Xperia
 
-Sony is the best-case brand for this. Flash mode (green LED) and fastboot (blue LED) work
-even when Android is dead, Sony publishes signed firmware, and an FTF can be flashed **with
-the userdata image deleted from the folder** — which repairs the system and leaves your files
-untouched. That is the most useful data-preserving repair available on any brand.
+Flash mode works even when Android is dead. Official firmware can be downloaded with XperiFirm
+and installed with Newflasher, which asks **"Do you want to keep userdata?"** Answer `y`. If it
+does not ask, stop. Do not delete the userdata file from the folder, as some guides say.
 
-One correction to the folklore: Xperia Companion's *Software repair* erases personal data.
-Its *Software update* path does not. Try update first.
-
-Run `ptransfer guide sony`.
+Xperia Companion's *Software repair* erases everything. Its *Software update* does not, but it
+is not offered for models released from May 2022. Full steps: `ptransfer guide sony`.
 
 ---
 
@@ -182,8 +117,8 @@ What it does:
 - **keeps the bundle** by default, so you still hold a full verified backup afterwards, and an
   interrupted transfer resumes instead of restarting
 - checks before it starts: both phones ready, not the same phone twice, and enough disk space
-- lists what still needs a tap on the new phone (contacts import, messages via the companion
-  app) rather than quietly finishing
+- lists what still needs a tap on the new phone (contacts import, messages through
+  SMS Backup & Restore) rather than quietly finishing
 
 ---
 
@@ -301,22 +236,17 @@ whether it unlocked, the app says so rather than pretending.
 
 ### Screen mirroring — the PC as the controller
 
-Press **Start mirroring** on the Screen tab. That's it.
+Press **Start mirroring** on the Screen tab. Mirroring runs on **scrcpy**, which is included,
+and your mouse and keyboard go straight to the phone.
 
-Mirroring runs on **scrcpy**, which captures the phone's display directly, so:
+**The PIN screen is black on the PC.** Android 13 and later hide it from every program. Type
+the PIN in the box and press *Unlock only*: it reaches the phone, and the picture appears once
+the phone is unlocked.
 
-- **the lock screen shows** — you can see the keypad and type your PIN into it
-- full frame rate and low latency, not a slideshow
-- mouse and keyboard go straight through, including modifier keys
+**Keyboard and mouse only** works without USB debugging, but shows no picture, and Windows
+often needs a different USB driver for it. A real USB keyboard plugged into the phone is easier.
 
-scrcpy ships inside the app, so there's nothing to install. (If a build ever lacks it, the
-app downloads it the first time you press Start mirroring — no button to hunt for.) Its window
-is embedded inside this app so you get one window, not two.
-
-If scrcpy can't run at all, the app falls back to a screenshot loop and says so. That fallback
-is slower and Android returns a **black rectangle for the lock screen**, because a screenshot
-of a secure surface is blocked — the app explains that when it happens and lets you type the
-PIN blind, which still works.
+If scrcpy cannot run, the app falls back to screenshots, which is slower.
 
 From the command line:
 
@@ -326,13 +256,21 @@ ptransfer screen --shot s.png    # one screenshot
 ptransfer screen --tap 540 1200
 ptransfer screen --text "hello"
 ptransfer screen --unlock        # prompts for the passcode, never echoes it
+ptransfer screen --otg           # keyboard and mouse only, no USB debugging needed
 ```
 
 **The one hard requirement:** the phone must have USB debugging on and have trusted this PC.
-That's an Android security control — it's what stops anyone with a cable reading a phone that
-isn't theirs, and no tool bypasses it. `ptransfer authorize` gets you through it as fast as
-possible (see below). If the screen is dead *and* debugging was never enabled, mirroring isn't
-available to any software; a USB-C hub with a mouse plugged into the phone is the usual route.
+No program gets round that; it is what stops a stranger with a cable reading your phone.
+
+**Dead screen, and this PC was never allowed?** In order of effort:
+
+1. Plug a USB keyboard into the phone: Enter, your PIN, Enter. Once unlocked, *File transfer*
+   copies photos without USB debugging.
+2. Some phones show their picture on a monitor through a USB-C hub with HDMI (Galaxy S, Note
+   and Fold, Xperia 1, 5 and PRO). Most Nokias cannot. Add a mouse and allow USB debugging.
+3. Have the screen replaced. It is the sure route, and it keeps your data.
+
+Samsung phones from One UI 7 block USB while locked, so do not restart one with a dead screen.
 
 ### The recovery menu helper
 
@@ -351,7 +289,7 @@ through, and what every option actually costs you.
 cache wipe doesn't work, do a factory reset". That's right if you want a working phone and
 don't need what's on it. It's the wrong move if you're trying to save your data: the reset
 discards the encryption key, so afterwards nothing — no tool, no paid recovery service — can
-get your photos or messages back. The app marks those entries in red and says so.
+get files back from the phone itself. The app marks those entries in red and says so.
 
 ### The command line
 
@@ -416,7 +354,7 @@ Nokia-8.3-20260804-1420.ptbundle/
   checksums.sha256     SHA-256 of every file
   media/               mirror of internal storage
   apps/<package>/      APKs, plus apps.json
-  data/                contacts.vcf, sms.json, calls.json, settings.json, device.json
+  data/                contacts.vcf, Texts.csv, Calls.csv, and the same as JSON
   logs/                transfer log, and a list of anything that could not be copied
 ```
 
@@ -425,12 +363,13 @@ transfer resumes. `ptransfer verify` re-hashes the lot.
 
 ---
 
-## The companion app
+## Putting texts back
 
-Android only lets the *current default SMS app* write to the message store. That is a
-platform rule, so restoring texts from a PC is impossible without an app on the phone.
-`companion/` holds an Android app that does the writing. It is optional: everything except
-SMS and call-log restore works without it.
+Android only lets the *current default SMS app* write messages, so a PC cannot restore them
+alone. The restore puts an `sms-….xml` and `calls-….xml` on the new phone in the format of the
+free app **SMS Backup & Restore** (by SyncTech), which does the rest.
+
+`companion/` holds unfinished source for an app of our own. Nothing depends on it.
 
 ---
 

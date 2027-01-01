@@ -108,6 +108,17 @@ jobs:
             --collect-submodules ptransfer `
             src/ptransfer/cli.py
 
+      # v0.1.11 was published without ever being started, and could not start.
+      - name: Check that both programs start
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $app = Start-Process dist/PhoneDataTransfer/PhoneDataTransfer.exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($app.ExitCode -eq 3) { Write-Warning "The window starts, but some bundled tools are missing." }
+          elseif ($app.ExitCode -ne 0) { throw "PhoneDataTransfer.exe does not start (exit code $($app.ExitCode))." }
+          ./dist/ptransfer.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "ptransfer.exe does not start." }
+
       - name: Collect everything into one folder
         shell: pwsh
         run: |
@@ -130,7 +141,7 @@ jobs:
           For the command line, open PowerShell in this folder and run:
               .\ptransfer.exe --help
               .\ptransfer.exe devices
-              .\ptransfer.exe nokia --fix-bootloop
+              .\ptransfer.exe nokia
 
           If Windows SmartScreen warns that the publisher is unknown, that is
           because this build is not code-signed. Choose "More info" then

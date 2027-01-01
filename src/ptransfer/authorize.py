@@ -33,7 +33,9 @@ log = logging.getLogger(__name__)
 # path to it is not.
 ENABLE_STEPS = {
     "samsung": [
-        "On the phone: Settings > About phone > Software information",
+        "On the phone: Settings > Security and privacy > Auto Blocker, and turn it off for now. "
+        "It blocks commands sent over USB.",
+        "Then Settings > About phone > Software information",
         "Tap 'Build number' seven times. It counts down at the bottom.",
         "Enter your PIN if it asks.",
         "Go back to Settings > Developer options",
@@ -59,6 +61,22 @@ PROMPT_STEPS = [
     "Unlock the phone and keep the screen on - the prompt only appears while unlocked.",
     "Look for 'Allow USB debugging?' on the phone.",
     "Tick 'Always allow from this computer', then tap Allow.",
+]
+
+# For a phone that works but shows nothing. None of this needs the PC.
+DEAD_SCREEN_STEPS = [
+    "Keep the phone switched on. Do not restart it, above all a Samsung: after a restart it can "
+    "refuse USB until it is unlocked.",
+    "Unlock it by fingerprint if you can. If not, plug a USB keyboard into the phone with a USB-C "
+    "adapter, press Enter, type your PIN and press Enter again.",
+    "See it on a monitor or TV if the model allows: a USB-C hub with HDMI works with Xperia 1 and "
+    "5, and with Galaxy S, Note and Fold. It does not work with most Nokias.",
+    "Or work by ear: hold both volume buttons for about three seconds, or say 'Hey Google, turn on "
+    "TalkBack'. Slide a finger to hear each item and double-tap to choose it.",
+    "Turn on USB debugging (Settings > About phone > tap Build number 7 times, then Developer "
+    "options), plug into this PC, and choose Always allow, then Allow.",
+    "If that is too hard, a new screen fitted by a repair shop is the sure way. Tell them not to "
+    "reset the phone.",
 ]
 
 USB_MODE_TIP = (
@@ -113,14 +131,7 @@ class Authorizer:
         except ToolError as exc:
             return AuthSituation("nothing", f"adb is not usable: {exc}")
 
-        online = [d for d in devices if d.state is State.ONLINE]
-        if online:
-            return AuthSituation(
-                "authorised",
-                f"{online[0].label} is connected and this computer is already trusted.",
-                device=online[0],
-            )
-
+        # First, because one trusted phone must not hide a second one still waiting.
         unauthorised = [d for d in devices if d.state is State.UNAUTHORIZED]
         if unauthorised:
             return AuthSituation(
@@ -130,6 +141,14 @@ class Authorizer:
                 steps=list(PROMPT_STEPS),
                 device=unauthorised[0],
                 can_prompt=True,
+            )
+
+        online = [d for d in devices if d.state is State.ONLINE]
+        if online:
+            return AuthSituation(
+                "authorised",
+                f"{online[0].label} is connected and this computer is already trusted.",
+                device=online[0],
             )
 
         offline = [d for d in devices if d.state is State.OFFLINE]
@@ -229,7 +248,7 @@ class Authorizer:
                 devices = []
 
             for d in devices:
-                if d.state == "device":
+                if d.state == "device" and (not serial or d.serial == serial):
                     return AuthResult(
                         True,
                         "Authorised - the phone now trusts this computer. "

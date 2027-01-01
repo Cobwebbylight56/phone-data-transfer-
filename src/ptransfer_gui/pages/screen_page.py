@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ptransfer.authorize import DEAD_SCREEN_STEPS
 from ptransfer.devices import Device
 from ptransfer.screen import (
     SECURE_SCREEN_HINT,
@@ -102,7 +103,7 @@ def embed_foreign_window(hwnd: int, parent: QWidget):
         if foreign is None:
             return None
         container = QWidget.createWindowContainer(foreign, parent)
-        container.setMinimumSize(300, 400)
+        container.setMinimumSize(300, 360)
         return container
     except Exception:  # pragma: no cover - platform dependent
         log.exception("could not embed the scrcpy window")
@@ -119,7 +120,7 @@ class ScreenView(QLabel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(300, 500)
+        self.setMinimumSize(300, 360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet("background: #111; color: #999;")
@@ -177,6 +178,9 @@ class ScreenView(QLabel):
         self.key_typed.emit(event)
 
 
+WAIT_LABEL = "Wait, unlock && mirror"
+
+
 class ScreenPage(QWidget):
     tap_requested = Signal(int, int)
     swipe_requested = Signal(int, int, int, int)
@@ -186,11 +190,13 @@ class ScreenPage(QWidget):
     wait_unlock_requested = Signal(str, bool, bool)  # credential, numeric, then-mirror
     start_requested = Signal(object)
     stop_requested = Signal()
+    cancel_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.device: Device | None = None
         self.embedded: QWidget | None = None
+        self._waiting = False
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<h2>Phone screen</h2>"))
@@ -216,14 +222,19 @@ class ScreenPage(QWidget):
 
         self.scrcpy_button = QPushButton("Open in scrcpy")
         self.scrcpy_button.setToolTip(
-            "scrcpy mirrors the display itself, so it is smoother and it can show the lock "
-            "screen, which a screenshot cannot."
+            "Opens the live picture in its own window instead of inside this one."
         )
         top.addWidget(self.scrcpy_button)
 
         self.get_scrcpy_button = QPushButton("Get scrcpy")
-        self.get_scrcpy_button.setToolTip("Download scrcpy (about 30 MB) so the lock screen can be seen.")
+        self.get_scrcpy_button.setToolTip("Download scrcpy (about 30 MB) for a smooth live picture.")
         top.addWidget(self.get_scrcpy_button)
+
+        self.otg_button = QPushButton("Keyboard and mouse only")
+        self.otg_button.setToolTip(
+            "Use this PC's keyboard and mouse on the phone without USB debugging. There is no picture."
+        )
+        top.addWidget(self.otg_button)
         self.refresh_scrcpy_state()
 
         save = QPushButton("Save screenshot…")
@@ -270,7 +281,8 @@ class ScreenPage(QWidget):
         blank_hint = QLabel(
             "For a phone whose screen is dead: type your PIN below and press <b>Wait, unlock &amp; "
             "mirror</b>. The app waits for the phone to finish booting, tells you when it is ready, "
-            "sends your PIN, and opens the live mirror by itself."
+            "sends your PIN, and opens the live mirror by itself. The PIN screen itself is always black "
+            "on a PC (Android hides it), but the PIN still works."
         )
         blank_hint.setWordWrap(True)
         blank_hint.setStyleSheet("color: #57606a;")
@@ -283,7 +295,7 @@ class ScreenPage(QWidget):
         self.passcode.returnPressed.connect(self._wait_unlock_mirror)
         unlock_row.addWidget(self.passcode, 1)
 
-        self.wait_unlock_button = QPushButton("Wait, unlock && mirror")
+        self.wait_unlock_button = QPushButton(WAIT_LABEL)
         self.wait_unlock_button.setToolTip(
             "Wait for the phone to boot, send the PIN, and open the mirror automatically."
         )
@@ -303,6 +315,10 @@ class ScreenPage(QWidget):
         self.auto_mirror_check = QCheckBox("Open the mirror automatically once unlocked")
         self.auto_mirror_check.setChecked(True)
         unlock_outer.addWidget(self.auto_mirror_check)
+
+        dead = QPushButton("Dead screen and this PC was never allowed?")
+        dead.clicked.connect(self._show_dead_screen_help)
+        unlock_outer.addWidget(dead)
         layout.addWidget(unlock_box)
 
         note = QLabel(
@@ -372,7 +388,15 @@ class ScreenPage(QWidget):
         self.passcode.clear()
         self.unlock_requested.emit(code, code.isdigit())
 
+    def set_running(self, running: bool) -> None:
+        """Waiting for a phone can take many minutes, so it must be stoppable."""
+        self._waiting = running
+        self.wait_unlock_button.setText("Stop waiting" if running else WAIT_LABEL)
+
     def _wait_unlock_mirror(self) -> None:
+        if self._waiting:
+            self.cancel_requested.emit()
+            return
         code = self.passcode.text()
         self.passcode.clear()
         self.wait_unlock_requested.emit(code, code.isdigit(), self.auto_mirror_check.isChecked())
@@ -381,6 +405,15 @@ class ScreenPage(QWidget):
         text, ok = QInputDialog.getText(self, "Type on the phone", "Text to send:")
         if ok and text:
             self.text_requested.emit(text)
+
+    def _show_dead_screen_help(self) -> None:
+        steps = "\n\n".join(f"{i}. {s}" for i, s in enumerate(DEAD_SCREEN_STEPS, 1))
+        QMessageBox.information(
+            self,
+            "Dead screen",
+            "No program can show a phone's screen before the phone allows it. These are the ways to "
+            "get that permission, or to do without it:\n\n" + steps,
+        )
 
     def _save_shot(self) -> None:
         pixmap = self.view.pixmap()
@@ -395,8 +428,6 @@ class ScreenPage(QWidget):
     # --- feedback -------------------------------------------------------
     def show_frame(self, png: bytes, width: int, height: int) -> None:
         self.view.show_frame(png, width, height)
-        # The secure-screen notice only matters on the screenshot fallback;
-        # scrcpy shows the lock screen for real.
         self.secure_notice.setVisible(self.view.blank and self.embedded is None)
         if self.view.blank and self.embedded is None:
             self.passcode.setFocus()
@@ -405,6 +436,7 @@ class ScreenPage(QWidget):
         installed = scrcpy_path() is not None
         self.scrcpy_button.setEnabled(installed)
         self.get_scrcpy_button.setVisible(not installed)
+        self.otg_button.setEnabled(installed)
 
     # --- the embedded scrcpy view -------------------------------------
     def embed(self, hwnd: int) -> bool:
@@ -418,9 +450,10 @@ class ScreenPage(QWidget):
         self.layout().insertWidget(self.layout().indexOf(self.view), container, 1)
         self.embedded = container
         self.hint.setText(
-            "Live mirror through scrcpy. The lock screen shows here, and your mouse and keyboard "
-            "go straight to the phone."
+            "Live picture. Your mouse and keyboard go straight to the phone. If it is black, the PIN "
+            "screen is up: type the PIN in the box below and press <b>Unlock only</b>."
         )
+        self.passcode.setFocus()
         return True
 
     def clear_embedded(self) -> None:

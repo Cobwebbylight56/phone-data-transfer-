@@ -7,8 +7,9 @@ Every walkthrough on the internet ends the same way: wipe cache, and if that
 does not work, factory reset. That final step is correct advice for getting a
 *phone* working again, and it is exactly wrong when the point is to get the
 *data* off it. A factory reset does not tidily erase your files; it discards
-the encryption key, and every remaining byte becomes permanently meaningless.
-There is no undelete afterwards, and no recovery service can help.
+the encryption key, and everything in the phone's own storage becomes
+permanently unreadable. Only memory cards, cloud copies and earlier backups
+survive.
 
 So the menu below is ordered the way the safe options actually run, and the
 destructive ones carry the warning the guides leave out.
@@ -52,17 +53,17 @@ MENU = (
         "Wipe cache partition",
         "Clears temporary system files. Your photos, messages and apps are not in the cache.",
         DataSafety.SAFE,
-        "The standard first repair. It fixes a boot loop caused by a half-applied update and "
-        "cannot cost you anything. Not present on newer phones, which have no cache partition - "
-        "that is normal, not a fault.",
+        "Only if the menu has exactly this line. Most newer phones have no cache partition, which is "
+        "normal, not a fault. If it is not there, do not choose 'Wipe data' instead: that erases "
+        "everything.",
     ),
     MenuEntry(
         "Apply update from ADB",
         "Installs a signed update package sent from this PC.",
         DataSafety.SAFE,
-        "This is the good one. A full update rebuilds the system and leaves your files alone. "
-        "Select it, then run 'ptransfer rescue --sideload <file.zip>'. For a Nokia, run "
-        "'ptransfer nokia --apply-ota' first - the phone may already be holding a signed package.",
+        "The best repair if you have the file. It must be the maker's full update for this exact "
+        "model, the same version or newer. Select it, then run "
+        "'ptransfer rescue --sideload <file.zip>'.",
     ),
     MenuEntry(
         "Apply update from SD card",
@@ -80,8 +81,8 @@ MENU = (
         "View recovery logs",
         "Shows why the last boot or update failed.",
         DataSafety.SAFE,
-        "Read-only, and the most useful thing in this menu. 'ptransfer nokia --logs' pulls the "
-        "same file to the PC and explains what it means.",
+        "Read-only, and it usually names the fault. Photograph the last lines: a locked phone does not "
+        "let a PC fetch this log.",
     ),
     MenuEntry(
         "Run graphics test / Run locale test",
@@ -99,8 +100,8 @@ MENU = (
         "Erases everything: photos, videos, messages, contacts, apps and their data.",
         DataSafety.WIPES,
         "This is the one to avoid while you still want the data. Guides recommend it because it "
-        "reliably produces a working phone - but it destroys the encryption key, so nothing is "
-        "recoverable afterwards by any tool or service. Use it only once you have your data back, "
+        "reliably produces a working phone - but it destroys the encryption key, so nothing in the "
+        "phone's storage is recoverable afterwards: no tool and no service can do it. Use it only once you have your data back, "
         "or once you have decided the phone matters more.",
     ),
     MenuEntry(
@@ -113,10 +114,9 @@ MENU = (
 
 SAFE_ORDER = (
     "Reboot system now",
-    "Wipe cache partition",
-    "Reboot system now",
     "View recovery logs",
     "Apply update from ADB",
+    "Wipe cache partition",
 )
 
 

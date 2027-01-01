@@ -40,7 +40,7 @@ def test_screenshots_only_when_scrcpy_cannot_be_had(monkeypatch):
     plan = choose_backend(scrcpy="", allow_download=False)
 
     assert plan.backend == "screencap"
-    assert "lock screen will be black" in plan.reason
+    assert "slower" in plan.reason
 
 
 def test_non_windows_without_scrcpy_falls_back(monkeypatch):
@@ -182,7 +182,7 @@ def test_bundled_tools_are_found_in_the_pyinstaller_internal_folder(tmp_path, mo
     monkeypatch.delenv("PTRANSFER_ADB", raising=False)
     monkeypatch.delenv("PTRANSFER_SCRCPY", raising=False)
 
-    assert pt.bundle_dir() == internal
+    assert pt.bundle_dirs() == [internal]
 
     found, source = pt.find_tool("adb", "PTRANSFER_ADB")
     assert found is not None and "platform-tools" in found
@@ -196,4 +196,25 @@ def test_no_internal_folder_is_not_a_problem(tmp_path, monkeypatch):
     from ptransfer import platform_tools as pt
 
     monkeypatch.setattr(pt, "app_dir", lambda: tmp_path)
-    assert pt.bundle_dir() is None
+    assert pt.bundle_dirs() == []
+
+
+def test_one_file_cli_finds_tools_beside_it_not_in_its_temp_folder(tmp_path, monkeypatch):
+    """ptransfer.exe unpacks itself elsewhere, but the tools are next to it."""
+    from ptransfer import platform_tools as pt
+
+    temp = tmp_path / "_MEI123"
+    temp.mkdir()
+    tools = tmp_path / "app" / "_internal" / "platform-tools"
+    tools.mkdir(parents=True)
+    (tools / "adb").write_text("x")
+
+    monkeypatch.setattr(pt.sys, "_MEIPASS", str(temp), raising=False)
+    monkeypatch.setattr(pt, "app_dir", lambda: tmp_path / "app")
+    monkeypatch.setattr(pt, "user_data_dir", lambda: tmp_path / "userdata")
+    monkeypatch.setattr(pt, "exe", lambda name: name)
+    monkeypatch.delenv("PTRANSFER_ADB", raising=False)
+
+    found, source = pt.find_tool("adb", "PTRANSFER_ADB")
+    assert found == str(tools / "adb")
+    assert source == "bundled"

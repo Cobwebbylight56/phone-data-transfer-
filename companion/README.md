@@ -1,4 +1,7 @@
-# Companion app (optional)
+# Companion app (unfinished)
+
+**You do not need this.** The desktop app prepares messages for the free *SMS Backup & Restore*
+app instead, and never uses this one. What follows describes the intended design.
 
 Android only lets the **current default SMS app** write to the message store. That is a
 platform rule with no way around it, so a PC cannot restore your texts on its own. This app

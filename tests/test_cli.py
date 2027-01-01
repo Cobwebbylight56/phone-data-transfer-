@@ -91,8 +91,9 @@ def test_guide_lists_brands_then_details(capsys):
 def test_guide_nokia_does_not_link_unlicensed_flashers(capsys):
     cli.main(["guide", "nokia"])
     out = capsys.readouterr().out.lower()
-    assert "authorised service" in out or "service point" in out
-    assert "nokia.com" in out
+    assert "care centre" in out
+    assert "hmd.com" in out
+    assert "nost" not in out
 
 
 def test_missing_tools_exits_with_guidance(monkeypatch, capsys):

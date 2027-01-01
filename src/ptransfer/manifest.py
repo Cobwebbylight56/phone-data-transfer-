@@ -66,6 +66,7 @@ class Manifest:
     app_version: str = ""
     created_at: str = ""
     finished_at: str = ""
+    complete: bool = False  # ran to the end without being stopped or unplugged
     source: SourceDevice = field(default_factory=SourceDevice)
     sections: dict[str, SectionResult] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -83,6 +84,8 @@ class Manifest:
             app_version=data.get("app_version", ""),
             created_at=data.get("created_at", ""),
             finished_at=data.get("finished_at", ""),
+            # Older bundles have no flag; finished_at was all they recorded.
+            complete=data.get("complete", bool(data.get("finished_at"))),
             warnings=list(data.get("warnings", [])),
         )
         m.source = SourceDevice(**{k: v for k, v in (data.get("source") or {}).items() if k in SourceDevice.__annotations__})
@@ -113,10 +116,17 @@ class Bundle:
         b.root.mkdir(parents=True, exist_ok=True)
         for sub in ("media", "apps", "data", "logs"):
             (b.root / sub).mkdir(exist_ok=True)
+        previous = None
+        if (b.root / MANIFEST_NAME).exists():  # carrying on with an earlier attempt
+            try:
+                previous = Manifest.from_json((b.root / MANIFEST_NAME).read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                log.warning("ignoring an unreadable manifest in %s", b.root)
         b.manifest = Manifest(
             app_version=app_version,
-            created_at=_now(),
+            created_at=previous.created_at if previous else _now(),
             source=source,
+            sections=previous.sections if previous else {},
         )
         b.save()
         return b
@@ -160,8 +170,9 @@ class Bundle:
             self.manifest.warnings.append(message)
         log.warning(message)
 
-    def finish(self) -> None:
+    def finish(self, complete: bool = True) -> None:
         self.manifest.finished_at = _now()
+        self.manifest.complete = complete
         self.save()
 
     def save(self) -> None:
@@ -171,12 +182,17 @@ class Bundle:
         tmp.replace(self.root / MANIFEST_NAME)
 
     # --- integrity ----------------------------------------------------
-    def write_checksums(self, progress=None) -> int:
-        """Hash every file in the bundle. Returns the number hashed."""
+    def write_checksums(self, progress=None, known: dict[Path, str] | None = None) -> int:
+        """Hash every file in the bundle. Returns the number hashed.
+
+        ``known`` holds digests already worked out while checking the copies,
+        so a big bundle is not read from disk twice.
+        """
+        known = known or {}
         lines: list[str] = []
         files = [p for p in sorted(self.root.rglob("*")) if p.is_file() and p.name not in (MANIFEST_NAME, CHECKSUM_NAME)]
         for i, p in enumerate(files, 1):
-            digest = sha256_file(p)
+            digest = known.get(p) or sha256_file(p)
             rel = p.relative_to(self.root).as_posix()
             lines.append(f"{digest}  {rel}")
             if progress:
@@ -225,6 +241,36 @@ def safe_bundle_name(device_label: str) -> str:
     while "--" in name:
         name = name.replace("--", "-")
     return (name or "phone") + "-" + time.strftime("%Y%m%d-%H%M")
+
+
+def find_resumable(folder: str | os.PathLike, serial: str, max_age_days: float = 7) -> Path | None:
+    """The newest unfinished bundle of this phone in ``folder``, if any.
+
+    Old ones are left alone: a phone changes over the weeks, and a fresh copy
+    beats topping up a stale one.
+    """
+    folder = Path(folder)
+    if not serial or not folder.is_dir():
+        return None
+    oldest = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - max_age_days * 86400))
+    found = []
+    for root in folder.glob("*.ptbundle"):
+        try:
+            manifest = Bundle.open(root).manifest
+        except (OSError, ValueError, TypeError):
+            continue
+        if manifest.source.serial == serial and not manifest.complete and manifest.created_at >= oldest:
+            found.append((manifest.created_at, root))
+    return max(found)[1] if found else None
+
+
+def bundle_path_for(folder: str | os.PathLike, label: str, serial: str = "", fresh: bool = False) -> Path:
+    """Where to put a backup: on top of an interrupted one, or a new folder."""
+    if not fresh:
+        unfinished = find_resumable(folder, serial)
+        if unfinished is not None:
+            return unfinished
+    return Path(folder) / (safe_bundle_name(label) + ".ptbundle")
 
 
 def iter_bundle_media(bundle: Bundle) -> Iterable[Path]:

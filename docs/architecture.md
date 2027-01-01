@@ -16,12 +16,13 @@ ptransfer/               the engine - pure stdlib, no Qt, importable and testabl
     devices.py           merges adb + fastboot + USB into one Device list
     content.py           contacts/SMS/call-log provider parsing
     manifest.py          the bundle format
+    copyplan.py          fewest adb calls that copy exactly the wanted files
     backup.py            phone  -> bundle
     restore.py           bundle -> phone
     transfer.py          phone -> PC -> phone, both connected at once
     recovery.py          diagnosis + rescue actions
     authorize.py         triggers the phone's 'Allow USB debugging?' prompt
-    nokia.py             Nokia rescue: A/B slots, log analysis, on-device OTA, boot-loop repair
+    nokia.py             Nokia rescue: A/B slots, log explanation, boot-loop repair
     screen.py            screenshot fallback + remote input (tap/swipe/type/unlock)
     mirror.py            scrcpy: the real mirroring engine, and its failure messages
     unlock.py            wait for boot -> narrate -> send PIN once -> clear for mirroring
@@ -50,8 +51,8 @@ leads the plan in fastboot and is absent from the recovery plan, rather than bei
 everywhere or nowhere.
 
 **Brand *actions* get their own module when there is real work to do.** `nokia.py` is the
-example: reading the phone's `last_log` and translating known failure signatures, reading and
-switching A/B slots, and finding the signed OTA the phone already downloaded. The generic
+example: reading the battery and the A/B slots, trying the older slot after a failed update, and
+translating known failure lines from the recovery log. The generic
 rescue explains; this executes.
 
 **Refusals live in the layer that knows.** `Fastboot.flash` raises on `userdata`/`metadata`/
@@ -63,23 +64,21 @@ what actually happened; `checksums.sha256` proves it arrived intact.
 
 ## Media copy strategy
 
-Naive `adb pull /sdcard` gives no progress and silently drops files it cannot read. Per-file
-pulls are accurate but far too slow across tens of thousands of photos. So:
+One pull per file is far too slow across tens of thousands of photos, and a whole-folder pull
+stops at the first file it cannot read. So:
 
-1. Inventory via `find … -exec stat` (with `find`-only and `ls -laR` fallbacks — toybox has no
-   `find -printf`).
+1. Inventory internal storage and each memory card. The listing ends with a marker, so one that
+   was cut short is never mistaken for a complete one. `/sdcard` is a symlink, hence the
+   trailing slash.
 2. Filter app-private and cache paths.
-3. Bulk-pull each top-level folder — fast path, with progress parsed from adb's `[ nn%]` lines.
-4. **Verify every file in the inventory arrived at the right size**, and retry individually
-   whatever did not.
-5. Anything still missing is written to `logs/media-not-copied.txt` and the section is marked
-   `partial` — not `ok`.
+3. `copyplan` picks whole folders where everything inside is wanted, and batches of files
+   elsewhere.
+4. Whatever did not arrive is retried as files.
+5. **Every copy's SHA-256 is compared with one computed on the phone.** A mismatch is fetched
+   again, once.
+6. Anything still wrong is written to `logs/media-not-copied.txt` and the section is `partial`.
 
-Step 4 is the one that matters. It is the difference between "the copy finished" and "your
-files are there".
-
-Re-running into the same bundle skips top-level folders whose files are already present at
-the right size, so an interrupted overnight transfer resumes instead of restarting.
+Re-running into the same bundle fetches only what is missing.
 
 ## Testing
 
@@ -89,8 +88,12 @@ verification pass, and `test_missing_files_are_reported_as_partial` proves the p
 making a file genuinely unpullable rather than mocking the outcome.
 
 ```bash
-python -m pytest            # 289 tests, no hardware, no display
+python -m pytest            # no hardware, no display
 ```
+
+`tests/test_packaging.py` runs both entry files as bare scripts, the way PyInstaller does. CI
+also starts the built programs before publishing them. Both exist because a release once went
+out that could not start.
 
 GUI tests run under `QT_QPA_PLATFORM=offscreen` and skip if PySide6 is absent. They build real
 widgets and assert on rendered output — which is how the `<file.zip>` escaping bug was caught:

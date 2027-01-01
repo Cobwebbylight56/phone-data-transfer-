@@ -36,7 +36,7 @@ STATE_HELP = {
     State.BOOTLOADER: "In fastboot. Go to the Rescue tab.",
     State.LOW_LEVEL: "In a low-level rescue mode. Go to the Rescue tab.",
     State.OFFLINE: "Detected but not responding - try Restart adb on the Rescue tab.",
-    State.UNKNOWN: "Unrecognised state.",
+    State.UNKNOWN: "Not answering. Turn on USB debugging, or use the Rescue tab if it will not start.",
 }
 
 

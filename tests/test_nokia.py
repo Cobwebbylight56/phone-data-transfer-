@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
+
 import pytest
 
 from fake_phone import FakePhone
@@ -96,8 +99,8 @@ def test_switch_slot_explains_a_locked_bootloader_refusal():
     outcome = NokiaRescue(manager(runner)).switch_slot(nokia_device(State.BOOTLOADER))
 
     assert outcome.status == "failed"
-    # The important part: it is not a dead end, and the user is told why.
-    assert "retries the other slot by itself" in outcome.detail
+    assert "no safe way round it" in outcome.detail
+    assert "say no" in outcome.detail  # to a factory reset
 
 
 def test_switch_slot_needs_fastboot_and_says_how_to_get_there():
@@ -182,6 +185,14 @@ def test_log_is_not_read_from_a_phone_in_fastboot():
 
 
 # --- on-device OTA ----------------------------------------------------
+def ota_zip() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("META-INF/com/android/metadata", "post-build=x")
+        z.writestr("payload.bin", b"x" * 1000)
+    return buffer.getvalue()
+
+
 def ota_phone(paths: list[str]) -> FakePhone:
     phone = FakePhone()
     original = phone._shell
@@ -205,7 +216,7 @@ def test_finds_a_downloaded_ota_the_phone_already_has():
 
 def test_apply_ota_stages_the_package_and_tells_you_the_next_command(tmp_path):
     phone = ota_phone(["/data/ota_package/update.zip"])
-    phone.files["/data/ota_package/update.zip"] = b"x" * (12 * 1024 * 1024)
+    phone.files["/data/ota_package/update.zip"] = ota_zip()
 
     outcome = NokiaRescue(manager(phone)).apply_ota_from_device(
         nokia_device(State.RECOVERY), "/data/ota_package/update.zip", tmp_path
@@ -225,7 +236,7 @@ def test_a_truncated_download_is_rejected_rather_than_offered(tmp_path):
         nokia_device(State.RECOVERY), "/cache/partial.zip", tmp_path
     )
     assert outcome.status == "failed"
-    assert "partial download" in outcome.message
+    assert "partly downloaded" in outcome.message
 
 
 # --- identification ---------------------------------------------------
@@ -285,8 +296,8 @@ def test_guided_rescue_from_fastboot_recommends_the_switch():
 
     slot_step = next(s for s in report.steps if s.name == "slot check")
     assert slot_step.status == "ok"
-    assert "very likely to fix this" in slot_step.message
-    assert "--switch-slot" in slot_step.detail
+    assert "worth trying once" in slot_step.message
+    assert "--fix-bootloop" in slot_step.detail
     assert "slot A: unbootable" in report.as_text()
 
 
@@ -311,12 +322,12 @@ def test_fastboot_plan_leads_with_the_slot_switch():
     )
 
 
-def test_recovery_plan_offers_the_on_device_ota_not_the_slot_switch():
+def test_recovery_plan_offers_a_full_update_not_the_slot_switch():
     from ptransfer.recovery import diagnose
 
     plan = diagnose([nokia_device(State.RECOVERY)])
     titles = [s.title for s in plan.steps]
-    assert any("already downloaded" in t for t in titles)
+    assert any("genuine full update" in t for t in titles)
     # Slot switching needs fastboot, so it must not be suggested from recovery.
     assert not any("other system slot" in t for t in titles)
 
@@ -327,3 +338,66 @@ def test_sony_plan_is_unaffected_by_the_nokia_specific_steps():
     plan = diagnose([Device(serial="S", state=State.BOOTLOADER, manufacturer="Sony")])
     assert plan.profile.key == "sony"
     assert not any("slot" in s.title.lower() for s in plan.steps)
+
+
+# --- mistakes this module must not make again -------------------------
+def slots_runner(vars_: str, set_active: Result | None = None) -> FakeRunner:
+    runner = FakeRunner()
+    runner.responses["fastboot -s NOK123 getvar all"] = Result(["fastboot"], 0, stderr=vars_)
+    runner.responses["fastboot -s NOK123 set_active"] = set_active or Result(["fastboot"], 0)
+    return runner
+
+
+def test_switching_to_a_slot_that_cannot_start_is_refused():
+    runner = slots_runner(GETVAR_SLOTS.replace("slot-unbootable:b: no", "slot-unbootable:b: yes"))
+    outcome = NokiaRescue(manager(runner)).switch_slot(nokia_device(State.BOOTLOADER))
+    assert outcome.status == "skipped"
+    assert not any("set_active" in c for c in runner.calls)
+
+
+def test_a_refused_switch_keeps_the_earlier_record(monkeypatch, tmp_path):
+    from ptransfer import nokia
+
+    monkeypatch.setattr(nokia, "_record_path", lambda: tmp_path / "slot.json")
+    nokia.remember_slot_switch("NOK123", "b", "a")
+    runner = slots_runner(GETVAR_SLOTS, Result(["fastboot"], 1, stderr="not allowed in Lock State"))
+    NokiaRescue(manager(runner)).switch_slot(nokia_device(State.BOOTLOADER))
+    assert nokia.last_slot_switch()["from"] == "b"
+
+
+def test_undo_does_not_touch_a_different_phone(monkeypatch, tmp_path):
+    from ptransfer import nokia
+
+    monkeypatch.setattr(nokia, "_record_path", lambda: tmp_path / "slot.json")
+    nokia.remember_slot_switch("SOMEONE-ELSE", "a", "b")
+    runner = slots_runner(GETVAR_SLOTS)
+    outcome = NokiaRescue(manager(runner)).undo_slot_switch(nokia_device(State.BOOTLOADER))
+    assert outcome.status == "skipped"
+    assert not any("set_active" in c for c in runner.calls)
+
+
+def test_a_system_that_has_started_before_is_not_rolled_back():
+    healthy = GETVAR_SLOTS.replace("slot-unbootable:a: yes", "slot-unbootable:a: no").replace(
+        "slot-successful:a: no", "slot-successful:a: yes"
+    )
+    runner = slots_runner(healthy)
+    attempt = NokiaRescue(manager(runner)).revert_update(nokia_device(State.BOOTLOADER), 0.1)
+    assert not attempt.performed
+    assert not any("set_active" in c for c in runner.calls)
+
+
+def test_a_low_battery_is_pointed_out():
+    from ptransfer.fastboot import battery_note
+
+    assert "Charge" in battery_note({"battery-soc-ok": "no"})
+    assert "3.40 V" in battery_note({"battery-voltage": "3400mV"})
+    assert "3.40 V" in battery_note({"battery-voltage": "3400000"})
+    assert battery_note({"battery-voltage": "4100"}) == ""
+    assert battery_note({}) == ""
+
+
+def test_lines_typed_from_the_phones_screen_are_explained():
+    from ptransfer.nokia import analyse_log
+
+    assert analyse_log("E: signature verification failed")
+    assert analyse_log("all is well") == []

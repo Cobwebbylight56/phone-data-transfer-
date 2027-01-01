@@ -97,10 +97,8 @@ class Fastboot:
     def slots(self, serial: str | None = None) -> "SlotInfo":
         """Read the A/B slot state.
 
-        On a device with two system slots, a failed update leaves the new slot
-        unbootable while the *old* one still holds a working system. Switching
-        back is the most effective data-safe repair there is - it rewrites
-        nothing and touches userdata not at all.
+        On a device with two system slots, a failed update can leave the new
+        slot unbootable while the *old* one still holds a working system.
         """
         vars_ = self.getvar_all(serial)
         if not vars_:
@@ -158,6 +156,25 @@ class Fastboot:
         if on_line is None:
             return self.raw(args, serial, timeout=1800)
         return self.runner.stream(self._base(serial) + args, on_line, timeout=1800, cancel=cancel)
+
+
+def battery_note(vars_: dict[str, str]) -> str:
+    """What the bootloader says about the battery, or "" if it does not say.
+
+    A phone that is merely flat restarts at the logo exactly like a broken one,
+    and an update that runs out of power halfway makes things worse.
+    """
+    if (vars_.get("battery-soc-ok") or "").strip().lower() == "no":
+        return "The battery is too low. Charge it for an hour before trying anything else."
+    m = re.search(r"\d+", vars_.get("battery-voltage") or "")
+    if not m:
+        return ""
+    millivolts = int(m.group())
+    if millivolts > 100_000:  # some bootloaders answer in microvolts
+        millivolts //= 1000
+    if 2000 < millivolts < 3600:
+        return f"The battery reads low ({millivolts / 1000:.2f} V). Charge it for an hour first."
+    return ""
 
 
 DESTRUCTIVE_PARTITIONS = {"userdata", "data", "metadata", "persist", "fsg", "modemst1", "modemst2"}

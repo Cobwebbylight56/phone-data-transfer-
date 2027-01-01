@@ -193,8 +193,8 @@ def test_type_digits_refuses_non_numeric():
     "raw,escaped",
     [
         ("hello world", "hello%sworld"),
-        ("a&b", "a\\&b"),
-        ("quote'it", "quote\\'it"),
+        ("a&b", "a&b"),
+        ("quote'it", "quote'it"),
         ("plain", "plain"),
     ],
 )
@@ -220,7 +220,9 @@ def test_empty_text_is_a_no_op():
     [
         ("mDreamingLockscreen=true", True),
         ("mDreamingLockscreen=false", False),
-        ("isStatusBarKeyguard=true", True),
+        ("User \"Me\" (id=0) (current): trusted=0, deviceLocked=1", True),
+        ("User \"Me\" (id=0) (current): trusted=1, deviceLocked=0", False),
+        ("  mIsShowing=true", True),
         ("nothing useful here", None),
     ],
 )
@@ -319,3 +321,10 @@ def test_every_menu_entry_says_what_it_does():
         assert e.does
         if e.destroys_data:
             assert e.advice, f"{e.label} must carry a warning"
+
+
+def test_a_typed_pin_never_reaches_the_log():
+    from ptransfer.proc import loggable
+
+    for typed in (["adb", "shell", "input text 'hunter2'"], ["adb", "shell", "input keyevent 8 9 10"]):
+        assert not any(secret in loggable(typed) for secret in ("hunter2", "8 9 10"))

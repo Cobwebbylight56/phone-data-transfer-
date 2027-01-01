@@ -131,56 +131,108 @@ class Adb:
         return int(m.group(1)) if m else None
 
     # --- files --------------------------------------------------------
-    def list_files(self, root: str, serial: str | None = None, timeout: float = 300) -> tuple[list["RemoteFile"], str]:
+    def connected(self, serial: str | None = None) -> bool:
+        return self.raw(["get-state"], serial, timeout=15).ok
+
+    def free_bytes(self, path: str = "/sdcard/", serial: str | None = None) -> int:
+        """Free space on the phone, or 0 when it will not say."""
+        res = self.shell(f"df -k {shlex.quote(path)} | tail -n 1", serial, timeout=30)
+        m = re.search(r"(\d+)\s+(\d+)\s+(\d+)\s+\d+%", res.stdout)
+        return int(m.group(3)) * 1024 if m else 0
+
+    def list_files(
+        self, root: str, serial: str | None = None, timeout: float = 1800
+    ) -> tuple[list["RemoteFile"], str]:
         """Inventory of every regular file under ``root``.
 
-        Returns (files, method). Toybox on Android has no ``find -printf``, so
-        the primary strategy is ``find ... -exec stat``; two fallbacks follow
-        for older/stripped shells.
-        """
-        q = shlex.quote(root)
+        Returns (files, method). ``find ... -exec stat`` is the primary
+        strategy; two fallbacks follow for older/stripped shells.
 
-        cmd = f"find {q} -type f -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null"
-        res = self.shell(cmd, serial, timeout=timeout)
-        files = parse_stat_inventory(res.stdout)
+        ``root`` always gets a trailing slash: /sdcard is a symlink, and toybox
+        ``find`` does not follow one named on its command line - without the
+        slash it lists nothing at all.
+
+        Raises :class:`ListingError` if the listing was cut short. A partial
+        list must never pass for the whole phone, because every later check
+        would then agree that nothing is missing.
+        """
+        q = shlex.quote(root.rstrip("/") + "/")
+
+        out = self._listing(f"find {q} -type f -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null", serial, timeout)
+        files = parse_stat_inventory(out)
         if files:
             return files, "stat"
 
-        # Fallback 1: find + `ls -l` per batch is far too slow; use `du`-free
-        # listing that at least gives us paths, sizes filled in later.
-        res = self.shell(f"find {q} -type f 2>/dev/null", serial, timeout=timeout)
-        paths = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("/")]
+        # Paths only; sizes stay unknown.
+        out = self._listing(f"find {q} -type f 2>/dev/null", serial, timeout)
+        paths = [ln.rstrip("\r") for ln in out.splitlines() if ln.startswith("/")]
         if paths:
-            return [RemoteFile(p, -1, 0) for p in paths], "find"
+            return [RemoteFile(posixpath.normpath(p), -1, 0) for p in paths], "find"
 
-        # Fallback 2: recursive ls (very old shells).
-        res = self.shell(f"ls -laR {q} 2>/dev/null", serial, timeout=timeout)
-        return parse_ls_recursive(res.stdout), "ls"
+        # Recursive ls, for very old shells.
+        out = self._listing(f"ls -laR {q} 2>/dev/null", serial, timeout)
+        return parse_ls_recursive(out), "ls"
+
+    def sd_cards(self, serial: str | None = None) -> list[str]:
+        """Memory cards in the phone, as paths. They are not part of /sdcard."""
+        names = self.shell("ls /storage", serial, timeout=20).stdout.split()
+        return [f"/storage/{n}" for n in names if re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", n)]
+
+    def hash_files(
+        self, root: str, serial: str | None = None, on_file: Callable[[str], None] | None = None
+    ) -> dict[str, str]:
+        """SHA-256 of every file under ``root``, worked out by the phone itself."""
+        found: dict[str, str] = {}
+
+        def line(text: str) -> None:
+            m = re.match(r"([0-9a-f]{64}) [ *](/.*)$", text)
+            if m:
+                path = posixpath.normpath(m.group(2))
+                found[path] = m.group(1)
+                if on_file is not None:
+                    on_file(path)
+
+        q = shlex.quote(root.rstrip("/") + "/")
+        self.stream(["shell", f"find {q} -type f -exec sha256sum {{}} + 2>/dev/null"], line, serial)
+        return found
+
+    def _listing(self, command: str, serial: str | None, timeout: float) -> str:
+        # find exits non-zero over a single unreadable folder, so its exit code
+        # cannot tell that apart from the cable coming out. An end marker can.
+        res = self.shell(f"{command}; echo {LISTING_END}", serial, timeout)
+        body, marker, _ = res.stdout.rpartition(LISTING_END)
+        if not marker:
+            why = "it took too long" if res.timed_out else (res.stderr.strip()[:160] or "the phone stopped answering")
+            raise ListingError(f"Could not finish listing the phone's files: {why}.")
+        return body
 
     def pull(
         self,
-        remote: str,
+        remote: str | Sequence[str],
         local: str,
         serial: str | None = None,
         on_line: Callable[[str], None] | None = None,
         cancel: Cancel | None = None,
         timeout: float | None = None,
     ) -> Result:
-        args = ["pull", "-a", remote, local]
+        """Copy from the phone. See :mod:`.copyplan` for adb's nesting rule."""
+        sources = [remote] if isinstance(remote, str) else list(remote)
+        args = ["pull", "-a", *sources, local]
         if on_line is None:
             return self.raw(args, serial, timeout=timeout)
         return self.stream(args, on_line, serial, timeout=timeout, cancel=cancel)
 
     def push(
         self,
-        local: str,
+        local: str | Sequence[str],
         remote: str,
         serial: str | None = None,
         on_line: Callable[[str], None] | None = None,
         cancel: Cancel | None = None,
         timeout: float | None = None,
     ) -> Result:
-        args = ["push", local, remote]
+        sources = [local] if isinstance(local, str) else list(local)
+        args = ["push", *sources, remote]
         if on_line is None:
             return self.raw(args, serial, timeout=timeout)
         return self.stream(args, on_line, serial, timeout=timeout, cancel=cancel)
@@ -200,8 +252,17 @@ class Adb:
         return self.raw(["install-multiple", "-r", *apks], serial, timeout=timeout)
 
     # --- content providers -------------------------------------------
-    def content_query(self, uri: str, serial: str | None = None, timeout: float = 180) -> Result:
-        return self.shell(f"content query --uri {shlex.quote(uri)}", serial, timeout=timeout)
+    def content_query(
+        self,
+        uri: str,
+        serial: str | None = None,
+        timeout: float = 180,
+        columns: Sequence[str] = (),
+    ) -> Result:
+        command = f"content query --uri {shlex.quote(uri)}"
+        if columns:
+            command += f" --projection {shlex.quote(':'.join(columns))}"
+        return self.shell(command, serial, timeout=timeout)
 
     # --- recovery / sideload -----------------------------------------
     def reboot(self, target: str = "", serial: str | None = None) -> Result:
@@ -221,6 +282,13 @@ class Adb:
         return self.stream(args, on_line, serial, timeout=3600, cancel=cancel)
 
 
+LISTING_END = "--ptransfer-end--"
+
+
+class ListingError(RuntimeError):
+    """The phone's file list is incomplete, so it cannot be relied on."""
+
+
 @dataclass(frozen=True)
 class RemoteFile:
     path: str
@@ -235,7 +303,7 @@ class RemoteFile:
 def parse_stat_inventory(text: str) -> list[RemoteFile]:
     files: list[RemoteFile] = []
     for line in text.splitlines():
-        line = line.strip()
+        line = line.rstrip("\r")
         if not line or "|" not in line:
             continue
         size_s, _, rest = line.partition("|")
@@ -243,7 +311,7 @@ def parse_stat_inventory(text: str) -> list[RemoteFile]:
         if not path.startswith("/"):
             continue
         try:
-            files.append(RemoteFile(path, int(size_s), int(mtime_s)))
+            files.append(RemoteFile(posixpath.normpath(path), int(size_s), int(mtime_s)))
         except ValueError:
             continue
     return files
@@ -258,7 +326,7 @@ def parse_ls_recursive(text: str) -> list[RemoteFile]:
         if not line:
             continue
         if line.endswith(":") and line.startswith("/"):
-            current = line[:-1]
+            current = posixpath.normpath(line[:-1])
             continue
         if line.startswith(("total ", "d", "l")):
             continue

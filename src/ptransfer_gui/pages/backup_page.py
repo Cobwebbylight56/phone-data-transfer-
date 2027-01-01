@@ -21,15 +21,15 @@ from PySide6.QtWidgets import (
 
 from ptransfer.backup import SECTIONS
 from ptransfer.devices import Device
-from ptransfer.manifest import safe_bundle_name
+from ptransfer.manifest import bundle_path_for
 from ptransfer.progress import Event, human_bytes
 
 SECTION_LABELS = {
     "deviceinfo": ("Phone details", "Model, Android version, settings inventory. Tiny."),
-    "media": ("Photos, videos and files", "Everything in internal storage. This is the big one."),
+    "media": ("Photos, videos and files", "Everything in internal storage and on a memory card. This is the big one."),
     "contacts": ("Contacts", "Exported as a standard .vcf any phone can import."),
-    "sms": ("Text messages", "Saved as JSON. Needs the companion app to write back."),
-    "calls": ("Call log", "Saved as JSON."),
+    "sms": ("Text messages", "Received and sent texts, also as a spreadsheet. Picture messages are not included."),
+    "calls": ("Call log", "Also saved as a spreadsheet."),
     "apps": ("Installed apps (APKs)", "The apps themselves. Their private data cannot be copied without root."),
     "settings": ("Settings snapshot", "A readable record. Android will not let most of it be written back."),
 }
@@ -121,10 +121,17 @@ class BackupPage(QWidget):
         if not sections:
             self.append("Nothing selected to copy.")
             return
-        name = safe_bundle_name(self.device.label) + ".ptbundle"
-        dest = str(Path(self.dest_edit.text()) / name)
+        dest = bundle_path_for(
+            self.dest_edit.text(),
+            self.device.label,
+            self.device.serial,
+            fresh=self.fresh_check.isChecked(),
+        )
         self.log.clear()
+        if dest.exists():
+            self.append("Carrying on with the backup that was interrupted earlier.")
         self.append(f"Backing up to {dest}")
+        dest = str(dest)
         self.start_requested.emit(self.device, dest, sections, self.fresh_check.isChecked())
 
     def set_running(self, running: bool) -> None:

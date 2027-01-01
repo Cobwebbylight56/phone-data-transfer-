@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -23,10 +24,7 @@ SMS_ROWS = (
 )
 CALL_ROWS = "Row: 0 _id=1, number=+447700900123, date=1700000000000, duration=61, type=2, name=Ada\n"
 
-VCARDS = {
-    "0r1-key": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nTEL:+447700900123\r\nEND:VCARD\r\n",
-    "0r2-key": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alan Turing\r\nTEL:+447700900999\r\nEND:VCARD\r\n",
-}
+NUMBERS = {"0r1-key": ["+447700900123"], "0r2-key": ["+447700900999"]}
 
 
 @pytest.fixture
@@ -42,7 +40,7 @@ def phone() -> FakePhone:
         contacts=CONTACT_ROWS,
         sms=SMS_ROWS,
         calls=CALL_ROWS,
-        vcards=VCARDS,
+        numbers=NUMBERS,
     )
 
 
@@ -82,20 +80,9 @@ def test_contacts_exported_as_real_vcards(phone, device, tmp_path):
     text = (bundle.data_dir / "contacts.vcf").read_text()
 
     assert text.count("BEGIN:VCARD") == 2
-    assert "Ada Lovelace" in text and "Alan Turing" in text
+    assert "FN:Ada Lovelace\n" in text and "TEL;TYPE=CELL:+447700900999" in text
     assert report.sections["contacts"].items == 2
     assert report.sections["contacts"].status == "ok"
-
-
-def test_contacts_fall_back_to_names_and_numbers(device, tmp_path):
-    phone = FakePhone(contacts=CONTACT_ROWS, vcards={})  # provider gives no vCards
-    report = run_backup(phone, device, tmp_path, sections=("contacts",))
-    bundle = Bundle.open(report.bundle_path)
-
-    section = report.sections["contacts"]
-    assert section.status == "partial"
-    assert "names and numbers only" in section.message
-    assert "Ada Lovelace" in (bundle.data_dir / "contacts.vcf").read_text()
 
 
 def test_sms_and_calls_are_normalised(phone, device, tmp_path):
@@ -118,7 +105,7 @@ def test_provider_refusal_is_reported_not_swallowed(device, tmp_path):
     section = report.sections["sms"]
 
     assert section.status == "failed"
-    assert "companion app" in section.message
+    assert "refused to share" in section.message
 
 
 def test_apps_section_saves_apks_and_warns_about_app_data(phone, device, tmp_path):
@@ -141,9 +128,70 @@ def test_missing_files_are_reported_as_partial(device, tmp_path):
     section = report.sections["media"]
 
     assert section.status == "partial"
-    assert "1 files unavailable" in section.message
+    assert "1 files not copied" in section.message
     listing = (tmp_path / "out.ptbundle" / "logs" / "media-not-copied.txt").read_text()
     assert "/sdcard/DCIM/b.jpg" in listing
+
+
+def test_a_memory_card_is_copied_too(device, tmp_path):
+    phone = FakePhone(files={"/sdcard/DCIM/a.jpg": b"a", "/storage/1A2B-3C4D/DCIM/b.jpg": b"bb"})
+    report = run_backup(phone, device, tmp_path, sections=("media",))
+    assert report.sections["media"].files == 2
+    found = [p.relative_to(tmp_path / "out.ptbundle").as_posix() for p in tmp_path.rglob("b.jpg")]
+    assert found == ["media/SD card 1A2B-3C4D/DCIM/b.jpg"]
+
+
+class Garbling(FakePhone):
+    """Hands over the right number of wrong bytes the first `bad` times."""
+
+    bad = 1
+
+    def _do_pull(self, args, params):
+        result = super()._do_pull(args, params)
+        target = Path(params[-1])
+        hits = [target] if target.is_file() else [p for p in target.rglob("a.jpg")]
+        for p in hits:
+            if p.name == "a.jpg" and self.bad > 0:
+                self.bad -= 1
+                p.write_bytes(b"X" * p.stat().st_size)
+        return result
+
+
+def test_a_garbled_copy_is_fetched_again(device, tmp_path):
+    phone = Garbling(files={"/sdcard/DCIM/a.jpg": b"real photo"})
+    report = run_backup(phone, device, tmp_path, sections=("media",))
+    assert phone.bad == 0  # it really was garbled once
+    assert report.sections["media"].status == "ok"
+    assert next(tmp_path.rglob("a.jpg")).read_bytes() == b"real photo"
+
+
+def test_a_copy_that_never_matches_is_reported(device, tmp_path):
+    phone = Garbling(files={"/sdcard/DCIM/a.jpg": b"real photo", "/sdcard/DCIM/b.jpg": b"fine"})
+    phone.bad = 99
+    report = run_backup(phone, device, tmp_path, sections=("media",))
+    assert report.sections["media"].status == "partial"
+    assert "a.jpg" in (tmp_path / "out.ptbundle" / "logs" / "media-not-copied.txt").read_text()
+
+
+def test_an_unplugged_phone_is_not_a_finished_backup(device, tmp_path):
+    phone = FakePhone(files={"/sdcard/DCIM/a.jpg": b"a"})
+    phone.unplugged = True
+    report = run_backup(phone, device, tmp_path, sections=("media",))
+    assert not report.ok
+
+
+def test_a_listing_that_was_cut_short_is_not_trusted(device, tmp_path):
+    phone = FakePhone(files={"/sdcard/DCIM/a.jpg": b"a"})
+    phone.listing_cut_short = True
+    report = run_backup(phone, device, tmp_path, sections=("media",))
+    assert report.sections["media"].status != "ok"
+
+
+def test_messages_are_saved_as_a_spreadsheet_too(phone, device, tmp_path):
+    run_backup(phone, device, tmp_path, sections=("sms", "calls"))
+    texts = next(tmp_path.rglob("Texts.csv")).read_text(encoding="utf-8-sig")
+    assert "Hello, how are you?" in texts
+    assert "+447700900123" in next(tmp_path.rglob("Calls.csv")).read_text(encoding="utf-8-sig")
 
 
 def test_second_run_skips_files_already_copied(phone, device, tmp_path):

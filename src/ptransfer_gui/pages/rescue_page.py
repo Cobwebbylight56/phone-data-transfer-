@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QPushButton,
     QTextEdit,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ptransfer.devices import State
 from ptransfer.menu import MENU, NAVIGATION, SAFE_ORDER
+from ptransfer.nokia import READ_LOG_ON_PHONE, analyse_log
 from ptransfer.menu import entry as menu_entry
 from ptransfer.oem import ALL_PROFILES
 from ptransfer.progress import Event
@@ -112,15 +114,14 @@ class RescuePage(QWidget):
 
         # Nokia gets its own panel: these actions do real work rather than
         # print advice, and they are the ones most likely to fix the phone.
-        self.nokia_box = QGroupBox("Nokia — everything here is data-safe")
+        self.nokia_box = QGroupBox("Nokia — nothing here erases your files")
         nokia_outer = QVBoxLayout(self.nokia_box)
 
         fix_row = QHBoxLayout()
         self.fix_button = QPushButton("Fix the boot loop — undo the update, or finish it")
         self.fix_button.setToolTip(
-            "Switches back to the system that was working before the update, restarts the phone "
-            "and checks whether it came back. If that does not help, it tries applying the update "
-            "in full instead. Neither writes to your data."
+            "After a failed update: switches back to the older system if the phone allows it, restarts "
+            "the phone and checks whether it came back. Most locked phones refuse, which does no harm."
         )
         self.fix_button.clicked.connect(self._nokia_fix_bootloop)
         fix_row.addWidget(self.fix_button, 1)
@@ -132,9 +133,8 @@ class RescuePage(QWidget):
         nokia_layout = QHBoxLayout()
         for label, slot in (
             ("Guided rescue", self._nokia_guided),
-            ("Read the phone's crash log", self._nokia_logs),
+            ("Explain the phone's log…", self._nokia_logs),
             ("Switch system slot", self._nokia_switch_slot),
-            ("Find update on phone", self._nokia_find_ota),
         ):
             b = QPushButton(label)
             b.clicked.connect(slot)
@@ -196,8 +196,8 @@ class RescuePage(QWidget):
             "Nearly every walkthrough ends with 'if the cache wipe does not work, do a factory "
             "reset'. That is right if you want a working phone and do not need what is on it. It "
             "is the wrong move here: the reset discards the encryption key, so afterwards no tool "
-            "and no recovery service can get your photos or messages back. Exhaust the safe "
-            "options first.</p>"
+            "and no recovery service can get files back from the phone itself. Try the safe options "
+            "first.</p>"
         )
         return "".join(html)
 
@@ -291,13 +291,20 @@ class RescuePage(QWidget):
         self._nokia("guided")
 
     def _nokia_logs(self) -> None:
-        self._nokia("logs")
+        """Explain the log lines the user reads off the phone's own screen."""
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Explain the phone's log", READ_LOG_ON_PHONE + "\n\nType any line that looks like an error:"
+        )
+        if not ok or not text.strip():
+            return
+        findings = analyse_log(text)
+        if not findings:
+            self.log.append("None of that matches a fault this app knows.")
+        for f in findings:
+            self.log.append(f"{f.meaning}\n   → {f.next_step}")
 
     def _nokia_switch_slot(self) -> None:
         self._nokia("switch-slot")
-
-    def _nokia_find_ota(self) -> None:
-        self._nokia("find-ota")
 
     def _nokia_fix_bootloop(self) -> None:
         self._nokia("fix-bootloop")

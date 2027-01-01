@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ptransfer.adb import (
+    LISTING_END,
     Adb,
     RemoteFile,
     filter_inventory,
@@ -78,10 +79,11 @@ def test_filter_inventory_excludes_app_private_dirs():
 def test_list_files_falls_back_when_stat_unsupported(runner: FakeRunner):
     def fake_run(args, timeout=60.0, input_text=None, cwd=None):
         joined = " ".join(args)
+        end = f"{LISTING_END}\n"
         if "-exec stat" in joined:
-            return Result(args, 1, stdout="", stderr="find: unknown option -exec")
+            return Result(args, 0, stdout=end, stderr="find: unknown option -exec")
         if "find" in joined:
-            return Result(args, 0, stdout="/sdcard/DCIM/a.jpg\n/sdcard/DCIM/b.jpg\n")
+            return Result(args, 0, stdout="/sdcard/DCIM/a.jpg\n/sdcard/DCIM/b.jpg\n" + end)
         return Result(args, 0, "")
 
     runner.run = fake_run  # type: ignore[assignment]

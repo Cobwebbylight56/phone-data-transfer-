@@ -296,7 +296,7 @@ def test_guide_page_renders_the_nokia_rescue_steps(app):
     text = page.view.toPlainText()
 
     assert "Nokia (HMD Global)" in text
-    assert "Switch to the other system slot" in text
+    assert "try the other system slot, once" in text
     assert "Volume Up" in text
 
 
@@ -335,9 +335,8 @@ def test_a_lock_screen_keypad_explains_itself_instead_of_showing_black(app):
 
     assert page.secure_notice.isVisibleTo(page)
     text = page.secure_notice.text()
-    assert "refuses to screenshot" in text
+    assert "Android hides this screen" in text
     assert "type your pin" in text.lower()
-    assert "scrcpy" in text
 
 
 def test_the_notice_goes_away_on_a_normal_screen(app):
@@ -533,8 +532,9 @@ def test_wait_unlock_flow_opens_the_mirror_when_it_can(app, monkeypatch):
     from ptransfer.unlock import Readiness, UnlockResult
 
     window = MainWindow()
-    window.selected = Device(serial="R58M", state=State.ONLINE, model="Nokia 8.3")
-    window.screen_page.set_device(window.selected)
+    # Nothing is picked: the phone was still starting when the button was pressed.
+    online = Device(serial="R58M", state=State.ONLINE, model="Nokia 8.3")
+    monkeypatch.setattr(window.manager, "scan", lambda deep=True: [online])
 
     # Stand in for the whole wait+unlock so the test is about the wiring.
     monkeypatch.setattr(
@@ -573,4 +573,44 @@ def test_wait_unlock_flow_does_not_mirror_when_unauthorised(app, monkeypatch):
     app.processEvents()
 
     assert mirrored == []
+    window.close()
+
+
+def test_waiting_for_a_phone_can_be_stopped(app):
+    from ptransfer_gui.pages.screen_page import ScreenPage
+
+    page = ScreenPage()
+    stopped, started = [], []
+    page.cancel_requested.connect(lambda: stopped.append(True))
+    page.wait_unlock_requested.connect(lambda *a: started.append(a))
+
+    page.set_running(True)
+    assert page.wait_unlock_button.text() == "Stop waiting"
+    page.wait_unlock_button.click()
+    assert stopped and not started
+
+    page.set_running(False)
+    page.wait_unlock_button.click()
+    assert started
+
+
+def test_mirroring_the_second_phone_closes_the_first(app, monkeypatch):
+    monkeypatch.setattr("ptransfer.devices.enumerate_usb", lambda runner=None: [])
+    monkeypatch.setattr("ptransfer_gui.main_window.MainWindow._first_run_check", lambda self: None)
+    from ptransfer_gui.main_window import MainWindow
+
+    class Session:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    window = MainWindow()
+    window.manager.tools.adb = "adb"  # never run here
+    first = window.scrcpy = Session()
+    monkeypatch.setattr(window, "_start_scrcpy", lambda device: None)
+    monkeypatch.setattr(window, "_start_screenshot_mirror", lambda device: None)
+    monkeypatch.setattr(window, "_run", lambda *a, **k: None)
+    window.start_mirroring(Device(serial="TWO", state=State.ONLINE))
+    assert first.stopped
     window.close()

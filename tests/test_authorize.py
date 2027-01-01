@@ -176,3 +176,10 @@ def test_requesting_with_debugging_off_explains_instead_of_waiting(monkeypatch):
 def test_situation_renders_numbered_steps():
     text = Authorizer(manager(adb_says("R58M unauthorized"))).situation().as_text()
     assert "1. " in text and "2. " in text
+
+
+def test_a_second_phone_still_waiting_is_not_hidden_by_a_ready_one():
+    runner = adb_says("R58M device\nNOK1 unauthorized")
+    situation = Authorizer(manager(runner)).situation()
+    assert situation.device.serial == "NOK1"
+    assert not situation.ready

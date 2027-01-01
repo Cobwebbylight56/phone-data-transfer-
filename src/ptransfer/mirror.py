@@ -2,11 +2,12 @@
 
 Why scrcpy rather than the screenshot loop:
 
-* it captures the **display**, not an app surface, so the lock screen keypad
-  comes through - the screenshot path gets a black rectangle there, which is
-  precisely the screen you need when the phone is locked;
 * it is 30-60 fps with low latency instead of a few frames a second;
 * it forwards mouse, keyboard and text properly, including modifier keys.
+
+What it cannot do is show the PIN keypad: since Android 12/13 that screen is
+hidden from scrcpy just as it is from screenshots. Typing still works there, so
+the PIN goes in blind and the picture appears once the phone is unlocked.
 
 So scrcpy is the default and the screenshot loop is the fallback, not the other
 way round. scrcpy is downloaded automatically the first time it is needed - a
@@ -26,6 +27,7 @@ import time
 from dataclasses import dataclass, field
 
 from .platform_tools import Tools, find_scrcpy, is_windows
+from .proc import ToolError
 
 log = logging.getLogger(__name__)
 
@@ -64,8 +66,7 @@ def choose_backend(scrcpy: str | None = None, allow_download: bool = True) -> Mi
         )
     return MirrorPlan(
         "screencap",
-        "scrcpy is not available, so falling back to screenshots - the lock screen will be "
-        "black and it will be slower.",
+        "scrcpy is not available, so falling back to screenshots, which is slower.",
     )
 
 
@@ -158,10 +159,8 @@ class ScrcpySession:
         """Whatever scrcpy said - its errors are unusually clear, so show them."""
         if self.process is None or self.process.stdout is None:
             return ""
-        try:
-            self.process.stdout.flush()
-        except Exception:
-            pass
+        if self.running:
+            return ""  # reading would block until scrcpy closes
         try:
             remaining = self.process.stdout.read() or ""
         except Exception:
@@ -181,6 +180,33 @@ class ScrcpySession:
                 self.process.kill()
         self.process = None
         self.hwnd = 0
+
+
+def start_otg(path: str, adb, serial: str | None = None) -> subprocess.Popen:
+    """This PC's keyboard and mouse on the phone, with no USB debugging at all.
+
+    There is no picture: the phone simply believes a keyboard was plugged in.
+    The adb server has to be stopped first, because on Windows only one program
+    can hold the USB device at a time.
+    """
+    try:
+        adb.kill_server()
+    except ToolError:
+        pass
+    command = [path, "--otg"]
+    if serial:
+        command += ["-s", serial]
+    return subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"
+    )
+
+
+OTG_FAILED = (
+    "The PC could not take over the phone's USB connection. With USB debugging off, Windows "
+    "usually needs a different driver for this, and changing it can break the phone's other "
+    "software - so try the simpler way first: plug a USB keyboard into the phone with a USB-C "
+    "adapter or hub, press Enter, type the PIN, and press Enter again."
+)
 
 
 def explain_failure(output: str) -> str:

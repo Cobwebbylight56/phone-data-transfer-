@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+from xml.etree import ElementTree
 
 import pytest
 
@@ -23,7 +23,7 @@ def bundle_path(tmp_path):
         contacts="Row: 0 _id=1, lookup=k1, display_name=Ada Lovelace\n",
         sms="Row: 0 _id=1, address=+441234, date=1700000000000, type=1, body=hi\n",
         calls="Row: 0 _id=1, number=+441234, date=1700000000000, duration=5, type=1\n",
-        vcards={"k1": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n"},
+        numbers={"k1": ["+441234"]},
     )
     device = Device(serial="SRC", state=State.ONLINE, manufacturer="Nokia", model="Nokia 8.3")
     engine = BackupEngine(Adb("adb", source), device)
@@ -53,23 +53,13 @@ def test_contacts_are_staged_and_flagged_for_the_user(bundle_path):
 
 
 def test_messages_say_plainly_that_a_pc_cannot_write_them(bundle_path):
-    target = FakePhone()  # no companion app installed
+    target = FakePhone()
     report = RestoreEngine(Adb("adb", target), "NEW").run(bundle_path, RestoreOptions())
 
     step = report.steps["sms"]
     assert step.status == "needs-user"
     assert "will not let a PC write them" in step.message
-    assert "/sdcard/Download/ptransfer/sms.json" in target.files
-
-
-def test_companion_app_changes_the_sms_advice(bundle_path):
-    target = FakePhone(packages={"com.ptransfer.companion": ["/data/app/companion/base.apk"]})
-    report = RestoreEngine(Adb("adb", target), "NEW").run(bundle_path, RestoreOptions())
-
-    step = report.steps["sms"]
-    assert step.status == "needs-user"
-    assert "Companion app opened" in step.message
-    assert any("default SMS app" in t for t in step.todo)
+    assert any("SMS Backup & Restore" in t for t in step.todo)
 
 
 def test_sections_can_be_limited(bundle_path):
@@ -107,5 +97,7 @@ def test_round_trip_keeps_contact_content(bundle_path):
     vcf = target.files["/sdcard/Download/ptransfer/contacts.vcf"].decode()
     assert "Ada Lovelace" in vcf
 
-    sms = json.loads(target.files["/sdcard/Download/ptransfer/sms.json"].decode())
-    assert sms[0]["body"] == "hi"
+    name = next(f for f in target.files if f.startswith("/sdcard/Download/ptransfer/sms-"))
+    sms = ElementTree.fromstring(target.files[name])
+    assert sms.get("count") == "1"
+    assert sms[0].get("body") == "hi" and sms[0].get("address") == "+441234"
