@@ -77,8 +77,8 @@ public class Copier
 			.ToArray();
 		string path = Path.Combine(label, string.Join(Path.DirectorySeparatorChar.ToString(), array));
 		string text = Path.Combine(dest, path);
-		string directoryName = Path.GetDirectoryName(text);
-		if (text.Length > 235 || directoryName.Length > 220)
+		// Windows' own path functions throw on a path that is too long, so measure it by hand.
+		if (text.Length > 235 || text.LastIndexOf(Path.DirectorySeparatorChar) > 220)
 		{
 			string text2 = array.Last();
 			string text3 = Path.GetExtension(text2);

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Pretend phones, for cable pulls and damage that a real one won't do on demand. Usage: simulated.sh PhoneCopy.exe
-cd "$(dirname "$0")"; H=$PWD; EXE=$(realpath "$1"); W=$(mktemp -d); export FAKE_ROOT=$W/w PHONECOPY_ADB=$H/adb
+EXE=$(realpath "$1"); cd "$(dirname "$0")"; H=$PWD; W=$(mktemp -d); export FAKE_ROOT=$W/w PHONECOPY_ADB=$H/adb
 app(){ mono "$EXE" "$@" 2>&1 | tee $W/out; }
 need(){ if eval "$1"; then echo "ok: $2"; else echo "FAILED: $2"; exit 1; fi; }
 on(){ echo "{\"$1\":{\"state\":\"device\",\"model\":\"$2\"}}" > $W/w/phones.json; }
