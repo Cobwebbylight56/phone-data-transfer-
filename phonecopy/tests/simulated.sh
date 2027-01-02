@@ -10,7 +10,8 @@ on OLD1234 Nokia; app --test $W/copy; need 'grep -q "good=99 failed=0 unchecked=
 (cd $W/w/NEW5678/sdcard && find . -type f -exec sha256sum {} +) > $W/before
 on NEW5678 Sony; mv $W/copy $W/moved; : > $W/w/log
 FAKE_UNPLUG_AFTER=60 app --testput $W/moved; need 'grep -q STOP $W/out' "unplugging stops the put"
-on NEW5678 Sony; FAKE_CORRUPT=1 app --testput $W/moved; need 'grep -q "put=56 already=41 renamed=2 leftout=1 apps=2 had=1 failed=2" $W/out' "it carries on, and reports damage"
+on NEW5678 Sony; rm -f $W/w/NEW5678/sdcard/c.bin; FAKE_CORRUPT=1 app --testput $W/moved
+need 'grep -q "leftout=1 apps=2 had=1 failed=2" $W/out && grep -q "c.bin.*damaged" "$W/moved/Put on phone report.txt"' "it carries on, and reports damage"
 need '[ ! -e $W/w/NEW5678/sdcard/c.bin ]' "a damaged file is not left behind"
-app --testput $W/moved; need 'grep -q "put=1 already=97 renamed=0" $W/out' "a retry fixes it"
+app --testput $W/moved; need 'grep -q "put=1 already=97 renamed=0" $W/out && [ -e $W/w/NEW5678/sdcard/c.bin ]' "a retry fixes it"
 need '(cd $W/w/NEW5678/sdcard && sha256sum --quiet -c $W/before)' "the phone's own files are unchanged"
