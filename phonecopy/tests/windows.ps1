@@ -4,8 +4,8 @@ $ErrorActionPreference = "Stop"
 $Folder = (Resolve-Path $Folder).Path; $Fake = (Resolve-Path $Fake).Path
 function Need($ok, $what) { if (-not $ok) { throw "FAILED: $what" }; Write-Host "ok: $what" }
 function App([string[]]$a) {
-  $p = Start-Process "$Folder\PhoneCopy.exe" -ArgumentList $a -Wait -PassThru -RedirectStandardOutput out.txt
-  $t = (Get-Content out.txt -Raw -Encoding utf8); Write-Host $t; if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }; return $t
+  $p = Start-Process "$Folder\PhoneCopy.exe" -ArgumentList $a -Wait -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+  $t = (Get-Content out.txt -Raw -Encoding utf8); Write-Host $t; Get-Content err.txt | Out-Host; if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }; return $t
 }
 foreach ($t in @(@("adb.exe","version"), @("fastboot.exe","--version"), @("scrcpy.exe","--version"))) {
   $o = & "$Folder\$($t[0])" $t[1] 2>&1 | Out-String; Need ($LASTEXITCODE -eq 0) "$($t[0]) starts: $(($o -split "`n")[0])"

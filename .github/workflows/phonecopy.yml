@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
     timeout-minutes: 20
     outputs:
@@ -58,9 +58,6 @@ jobs:
           Copy-Item tools/platform-tools/fastboot.exe $out
           Copy-Item tools/platform-tools/NOTICE.txt "$out/Google tools NOTICE.txt"
           foreach ($f in "adb.exe", "scrcpy.exe", "scrcpy-server", "fastboot.exe") { if (-not (Test-Path "$out/$f")) { throw "$f is missing" } }
-      - name: Test on Windows
-        shell: pwsh
-        run: ./phonecopy/tests/windows.ps1 -Folder "${{ steps.build.outputs.name }}" -Fake build-fake/fakeadb.exe
       - name: Zip
         shell: pwsh
         run: Compress-Archive "${{ steps.build.outputs.name }}" "${{ steps.build.outputs.name }}.zip"
@@ -68,11 +65,34 @@ jobs:
         with:
           name: phonecopy
           path: ${{ steps.build.outputs.name }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fakeadb
+          path: build-fake
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecopy
+      - uses: actions/download-artifact@v4
+        with:
+          name: fakeadb
+          path: build-fake
+      - name: Test on Windows
+        shell: pwsh
+        run: |
+          Expand-Archive "${{ needs.build.outputs.name }}.zip" .
+          ./phonecopy/tests/windows.ps1 -Folder "${{ needs.build.outputs.name }}" -Fake build-fake/fakeadb.exe
 
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: windows
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +122,7 @@ jobs:
 
   publish:
     runs-on: ubuntu-latest
-    needs: [windows, android]
+    needs: [build, windows, android]
     if: github.ref == 'refs/heads/claude/android-data-transfer-bricked-gf0wx8' || github.ref_name == github.event.repository.default_branch
     permissions:
       contents: write
@@ -114,11 +134,11 @@ jobs:
         with:
           tag_name: phonecopy-v1.4.${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: ${{ needs.windows.outputs.name }}
+          name: ${{ needs.build.outputs.name }}
           body: |
-            **PhoneCopy for Windows.** Download `${{ needs.windows.outputs.name }}.zip` below, right-click it and choose **Extract All**, then double-click **PhoneCopy.exe**.
+            **PhoneCopy for Windows.** Download `${{ needs.build.outputs.name }}.zip` below, right-click it and choose **Extract All**, then double-click **PhoneCopy.exe**.
 
             Everything it needs is in the folder. Windows may warn that the publisher is unknown, because the app isn't signed: choose **More info → Run anyway**.
-          files: ${{ needs.windows.outputs.name }}.zip
+          files: ${{ needs.build.outputs.name }}.zip
           # The plain "latest" link belongs to Phone Data Transfer.
           make_latest: false
