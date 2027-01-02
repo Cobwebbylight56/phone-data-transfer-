@@ -431,7 +431,7 @@ public class Copier
 		List<string[]> list4 = Query("content://sms", "date", "type", "address", "body");
 		if (list4 == null)
 		{
-			Notes.Add("Texts: the phone wouldn't hand these over.");
+			Notes.Add("Texts: the phone wouldn't hand these over. Reason: " + lastError);
 		}
 		else
 		{
@@ -448,7 +448,7 @@ public class Copier
 		List<string[]> list5 = Query("content://call_log/calls", "date", "type", "duration", "number");
 		if (list5 == null)
 		{
-			Notes.Add("Call history: the phone wouldn't hand this over.");
+			Notes.Add("Call history: the phone wouldn't hand this over. Reason: " + lastError);
 		}
 		else
 		{
