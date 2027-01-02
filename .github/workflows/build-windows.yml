@@ -13,6 +13,10 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
+    # PhoneCopy is a separate app with its own build and its own releases.
+    paths-ignore:
+      - "phonecopy/**"
+      - ".github/workflows/phonecopy.yml"
   workflow_dispatch:
 
 permissions:

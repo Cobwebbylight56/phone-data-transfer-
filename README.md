@@ -6,6 +6,10 @@ helps you rescue a phone that will not boot.
 Works with any Android brand. Nokia (HMD) and Sony Xperia get dedicated rescue guides,
 because those are the two where brand-specific knowledge makes the biggest difference.
 
+**Want the simpler app?** [PhoneCopy](https://github.com/Cobwebbylight56/phone-data-transfer-/releases?q=PhoneCopy&expanded=true)
+is one small window that copies a phone, shows its screen and puts the copy on another
+phone. Its code is in [`phonecopy/`](phonecopy/).
+
 ---
 
 ## What it copies
