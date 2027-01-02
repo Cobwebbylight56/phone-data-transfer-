@@ -40,15 +40,24 @@ jobs:
       - name: Add adb, fastboot and scrcpy
         shell: pwsh
         env:
-          PYTHONPATH: src
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = "Stop"
           $out = "${{ steps.build.outputs.name }}"
-          python -c "from ptransfer.platform_tools import *; download_platform_tools('build-tools'); download_scrcpy('build-tools/scrcpy')"
-          $s = (Get-ChildItem build-tools/scrcpy -Filter scrcpy.exe -Recurse | Select-Object -First 1).DirectoryName
+          gh release download -R Genymobile/scrcpy -p "scrcpy-win64-*.zip" -p "SHA256SUMS.txt" -D tools
+          if ($LASTEXITCODE) { throw "scrcpy download failed" }
+          $zip = Get-Item tools/scrcpy-win64-*.zip
+          $want = (Select-String -Path tools/SHA256SUMS.txt -SimpleMatch $zip.Name).Line.Split(" ")[0]
+          if ((Get-FileHash $zip).Hash -ne $want) { throw "scrcpy does not match its checksum" }
+          Expand-Archive $zip tools/scrcpy
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile tools/pt.zip
+          Expand-Archive tools/pt.zip tools
+          $s = (Get-ChildItem tools/scrcpy -Filter scrcpy.exe -Recurse | Select-Object -First 1).DirectoryName
           Get-ChildItem $s -File | Where-Object { $_.Extension -notin ".bat", ".vbs" } | Copy-Item -Destination $out
           if (Test-Path "$out/LICENSE.txt") { Rename-Item "$out/LICENSE.txt" "scrcpy LICENSE.txt" }
-          Copy-Item build-tools/platform-tools/fastboot.exe $out
-          Copy-Item build-tools/platform-tools/NOTICE.txt "$out/Google tools NOTICE.txt"
+          Copy-Item tools/platform-tools/fastboot.exe $out
+          Copy-Item tools/platform-tools/NOTICE.txt "$out/Google tools NOTICE.txt"
+          foreach ($f in "adb.exe", "scrcpy.exe", "scrcpy-server", "fastboot.exe") { if (-not (Test-Path "$out/$f")) { throw "$f is missing" } }
       - name: Test on Windows
         shell: pwsh
         run: ./phonecopy/tests/windows.ps1 -Folder "${{ steps.build.outputs.name }}" -Fake build-fake/fakeadb.exe
