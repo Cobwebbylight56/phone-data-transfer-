@@ -1,0 +1,14 @@
+PhoneCopy VERSION
+
+1. Right-click the ZIP and choose Extract All. Don't run it from inside the ZIP.
+2. Open the PhoneCopy-VERSION folder and double-click PhoneCopy.exe.
+   If Windows or your antivirus warns you, it's because the app isn't signed.
+3. Keep every file in this folder together.
+
+To move to a new phone
+1. Plug in the old phone and press Copy everything.
+2. Unplug it, plug in the new phone.
+3. Press Put a copy on another phone and pick the old phone's folder.
+
+Copies made with version 1.3 work too, but have no apps in them.
+PhoneCopy never wipes a phone, and never replaces files already on one.

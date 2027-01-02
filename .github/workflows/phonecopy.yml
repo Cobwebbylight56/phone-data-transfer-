@@ -1,0 +1,115 @@
+name: phonecopy
+
+# Builds PhoneCopy, tests it on Windows and on real Android, then publishes it
+# as its own release. Each build has its own version: 1.4.<run number>.
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "phonecopy/**"
+      - ".github/workflows/phonecopy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      name: ${{ steps.build.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        id: build
+        shell: pwsh
+        run: |
+          $v = "1.4.${{ github.run_number }}"; $out = "PhoneCopy-$v"
+          "name=$out" | Out-File $env:GITHUB_OUTPUT -Append
+          $info = "phonecopy/Properties/AssemblyInfo.cs"
+          (Get-Content $info -Raw).Replace("1.4.0.0", "$v.0") | Set-Content $info
+          dotnet build phonecopy/PhoneCopy.csproj -c Release -o build-pc
+          if ($LASTEXITCODE) { throw "build failed" }
+          dotnet build phonecopy/tests/fakeadb/FakeAdb.csproj -c Release -o build-fake
+          if ($LASTEXITCODE) { throw "build failed" }
+          New-Item -ItemType Directory $out | Out-Null
+          Copy-Item build-pc/PhoneCopy.exe $out
+          (Get-Content "phonecopy/READ ME.txt" -Raw).Replace("VERSION", $v) | Set-Content "$out/READ ME.txt"
+      - name: Add adb, fastboot and scrcpy
+        shell: pwsh
+        env:
+          PYTHONPATH: src
+        run: |
+          $out = "${{ steps.build.outputs.name }}"
+          python -c "from ptransfer.platform_tools import *; download_platform_tools('build-tools'); download_scrcpy('build-tools/scrcpy')"
+          $s = (Get-ChildItem build-tools/scrcpy -Filter scrcpy.exe -Recurse | Select-Object -First 1).DirectoryName
+          Get-ChildItem $s -File | Where-Object { $_.Extension -notin ".bat", ".vbs" } | Copy-Item -Destination $out
+          if (Test-Path "$out/LICENSE.txt") { Rename-Item "$out/LICENSE.txt" "scrcpy LICENSE.txt" }
+          Copy-Item build-tools/platform-tools/fastboot.exe $out
+          Copy-Item build-tools/platform-tools/NOTICE.txt "$out/Google tools NOTICE.txt"
+      - name: Test on Windows
+        shell: pwsh
+        run: ./phonecopy/tests/windows.ps1 -Folder "${{ steps.build.outputs.name }}" -Fake build-fake/fakeadb.exe
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive "${{ steps.build.outputs.name }}" "${{ steps.build.outputs.name }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonecopy
+          path: ${{ steps.build.outputs.name }}.zip
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecopy
+      - name: Get ready
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mono-runtime libmono-system-windows-forms4.0-cil libmono-system-management4.0-cil libmono-system-core4.0-cil
+          unzip -q PhoneCopy-*.zip && mv PhoneCopy-*/PhoneCopy.exe app.exe
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Simulated phones
+        run: phonecopy/tests/simulated.sh app.exe
+      - name: Real Android ${{ matrix.api }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          disable-animations: false
+          script: phonecopy/tests/emulator.sh app.exe
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [windows, android]
+    if: github.ref == 'refs/heads/claude/android-data-transfer-bricked-gf0wx8' || github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecopy
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: phonecopy-v1.4.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.windows.outputs.name }}
+          body: |
+            **PhoneCopy for Windows.** Download `${{ needs.windows.outputs.name }}.zip` below, right-click it and choose **Extract All**, then double-click **PhoneCopy.exe**.
+
+            Everything it needs is in the folder. Windows may warn that the publisher is unknown, because the app isn't signed: choose **More info → Run anyway**.
+          files: ${{ needs.windows.outputs.name }}.zip
+          # The plain "latest" link belongs to Phone Data Transfer.
+          make_latest: false
