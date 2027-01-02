@@ -1,0 +1,65 @@
+name: phonecopy-tour
+
+# Started by hand. Installs a published PhoneCopy the way a person would, clicks
+# through it on Windows and with real Android, and keeps the pictures.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to try, such as 1.4.6
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  URL: https://github.com/${{ github.repository }}/releases/download/phonecopy-v${{ inputs.version }}/PhoneCopy-${{ inputs.version }}.zip
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and click through
+        shell: pwsh
+        run: |
+          dotnet build phonecopy/tests/fakeadb/FakeAdb.csproj -c Release -o build-fake
+          Invoke-WebRequest $env:URL -OutFile p.zip
+          Expand-Archive p.zip .
+          ./phonecopy/tests/tour.ps1 -Folder "PhoneCopy-${{ inputs.version }}" -Fake build-fake/fakeadb.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tour-windows
+          path: shots
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mono-runtime libmono-system-windows-forms4.0-cil libmono-system-management4.0-cil libmono-system-core4.0-cil xvfb openbox xdotool imagemagick fonts-dejavu fonts-liberation >/dev/null
+          curl -fsSL "$URL" -o p.zip && unzip -q p.zip && mv PhoneCopy-*/ app
+          gh release download -R Genymobile/scrcpy -p "scrcpy-linux-x86_64-*.tar.gz" -O s.tgz && mkdir sc && tar xzf s.tgz -C sc --strip-components=1
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Real Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_5
+          script: phonecopy/tests/tour.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tour-android
+          path: shots
